@@ -1437,33 +1437,8 @@ bool MetalModel::encode_image(const float* px, int gh, int gw, std::vector<float
                   bVv = buf((size_t)Np * D), bO = buf((size_t)Np * D), bF = buf((size_t)Np * F),
                   bPos = buf((size_t)N * D), bRp = buf((size_t)Np * 2), bOut = buf((size_t)M * O);
     memcpy(bIn.contents, px, (size_t)N * K * 4);
-    // learned position grid, bilinear (align_corners) to gh x gw, and the patch (row, column) for the 2D rope; both
-    // in merge-block order like the patches
-    auto linspace = [](int n, int side) {
-      std::vector<float> r(n);
-      for (int i = 0; i < n; i++) r[i] = n == 1 ? 0.f : (float)i * (side - 1) / (n - 1);
-      return r;
-    };
-    std::vector<float> hy = linspace(gh, side), wx = linspace(gw, side);
-    float* pos = (float*)bPos.contents;
-    uint32_t* rp = (uint32_t*)bRp.contents;
-    const float* pe = W.pos.data();
-    int k = 0;
-    for (int br = 0; br < gh / m; br++)
-      for (int bc = 0; bc < gw / m; bc++)
-        for (int r = 0; r < m; r++)
-          for (int cc = 0; cc < m; cc++, k++) {
-            int y = br * m + r, x = bc * m + cc;
-            rp[2 * k] = y;
-            rp[2 * k + 1] = x;
-            int y0 = (int)hy[y], x0 = (int)wx[x], y1 = std::min(y0 + 1, side - 1), x1 = std::min(x0 + 1, side - 1);
-            float dy = hy[y] - y0, dx = wx[x] - x0;
-            float w00 = (1 - dy) * (1 - dx), w01 = (1 - dy) * dx, w10 = dy * (1 - dx), w11 = dy * dx;
-            const float *a = pe + (size_t)(y0 * side + x0) * D, *b = pe + (size_t)(y0 * side + x1) * D,
-                        *c = pe + (size_t)(y1 * side + x0) * D, *d = pe + (size_t)(y1 * side + x1) * D;
-            float* o = pos + (size_t)k * D;
-            for (int j = 0; j < D; j++) o[j] = w00 * a[j] + w01 * b[j] + w10 * c[j] + w11 * d[j];
-          }
+    // learned position grid (interpolated) and the patch (row, column) for the 2D rope
+    vision_grid(W.pos.data(), side, D, gh, gw, m, (float*)bPos.contents, (uint32_t*)bRp.contents);
     id<MTLCommandBuffer> cb;
     Enc e = begin(cb);
     auto ln = [&](id<MTLBuffer> x, id<MTLBuffer> w, id<MTLBuffer> b, id<MTLBuffer> y, int rows) {

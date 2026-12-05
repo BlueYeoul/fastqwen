@@ -15,7 +15,7 @@ llama-server-style HTTP server or an interactive terminal chat.
 | Context | 64k tokens by default (QSA sparse attention + DeltaNet keep generation speed nearly flat as the context grows) |
 | Tool-calling agent loop | 30 chained calls, 30/30 correct, ~19–21 s (97% prefix-cache hits) |
 | Prompt cache | Reuses the conversation after editing the last message, regenerating, switching branches, or an unrelated request in between |
-| Images | Vision tower on the GPU: a 1024-token image (default cap) encodes in ~0.3 s; re-sent images hit the prompt cache |
+| Images | Vision tower on the GPU: a 400-token image encodes in ~0.3 s, a 1024-token one (default cap) in ~1.2 s; re-sent images hit the prompt cache |
 | Memory | 4.4 GB process footprint + memory-mapped weights (38 GB GPU-mapped; the 17.9 GB n-gram table is read from SSD on demand) |
 
 ## Requirements
@@ -84,6 +84,8 @@ Without `-m`, `$FASTQWEN_MODEL` is used. OpenAI-compatible clients such as Open 
 | `--image-max-tokens N` | 1024 | Max tokens per image (64..16384, 32×32 pixels each). Larger images are downscaled |
 | `--no-image-urls` | | Accept images only as `data:` URLs (the server downloads no http(s) URLs) |
 | `--no-vision` | | Do not load the vision tower |
+| `--vision-backend B` | gpu | Experimental. `ane`: encode images on the Neural Engine (see [Images](#images)); `auto`: only while the engine is busy |
+| `--vision-ane PATH` | DIR/vision-ane.mlpackage | Core ML vision package for `--vision-backend ane\|auto` |
 | `run` only: `-p TEXT`, `-f FILE`, `-s TEXT`, `-i FILE`, `--hide-reasoning` | | One-shot prompt, prompt from a file, system prompt, attach an image to the first message (repeatable), hide the reasoning |
 
 ## API
@@ -121,6 +123,33 @@ fastqwen run -m Qwen4-35B-A3B-FP8 -i photo.jpg -p "Transcribe the text in this i
   kept, 64 to `--image-max-tokens` tokens). An 800×500 image is 400 tokens.
 - Encoded images are kept (up to 512 MB) and identified by content, so a conversation that re-sends its images
   reuses both the encoding and the prompt cache. A different image in the same place is never mistaken for a cached one.
+
+### Neural Engine encoding (experimental)
+
+On a machine that serves the model while also running other GPU work (agents, apps), the vision tower can move to
+the Neural Engine. The request then encodes its images *before* it takes the engine, while the GPU keeps decoding the
+running request, and the GPU never runs the vision tower. Build the Core ML package once (coremltools needs
+Python ≤ 3.13), then start the server with `--vision-backend ane`:
+
+```bash
+uv venv -p 3.12 /tmp/fq-coreml && uv pip install -p /tmp/fq-coreml coremltools numpy
+/tmp/fq-coreml/bin/python scripts/build_vision_ane.py Qwen4-35B-A3B-FP8 Qwen4-35B-A3B-FP8/vision-ane.mlpackage
+```
+
+```bash
+fastqwen serve -m Qwen4-35B-A3B-FP8 --vision-backend ane
+```
+
+- The package holds four sizes (64, 256, 576, 1024 tokens; an image is padded to the next one). Larger images, and
+  every image until the sizes are loaded, use the GPU. The first start compiles them for the Neural Engine
+  (about 2 minutes for all four, in the background); later starts load them in under a second each.
+- Measured (M5 Pro): a 1024-token image takes 1.9 s on the Neural Engine (1.2 s on the GPU). While it encodes, the
+  running request decodes ~25% slower (shared memory bandwidth) for those 2 s; the image's request, if it had to wait,
+  starts ~1.5 s sooner. Memory: +0.3 GB; the package is 850 MB.
+- Accuracy: the Neural Engine computes in FP16, so its features are less exact than the GPU's (relative error 3% for
+  small images, 7% at 1024 tokens). Descriptions and receipt OCR came out the same as with the GPU, but one
+  borderline test answer flipped (a red circle and blue square read as "red red"). Hence experimental, default `gpu`.
+- `auto` uses the Neural Engine only when a request arrives while another is generating, and the faster GPU otherwise.
 
 ## Prompt cache
 
@@ -232,6 +261,7 @@ cpp/src/
   model.cpp         CPU engine (reference for validation)
   chat.cpp          chat template, tool-call parsing
   vision.mm         image decoding / resizing into patches, image fetching, store of encoded images
+  vision_ane.mm     vision tower on the Neural Engine (Core ML; experimental)
   http.cpp json.h   minimal HTTP server / JSON
   tokenizer.cpp     tiktoken-compatible BPE
   iopool.h          parallel reads of the n-gram table
@@ -241,7 +271,7 @@ swift/              Swift + Metal engine
 tests/              regression tests
 bench/              tool-calling bench
 ref/                NumPy references (qwen4_ref.py, vision_ref.py), test-checkpoint generator and configs
-scripts/            model download, shader generation, misaligned-checkpoint helper
+scripts/            model download, shader generation, misaligned-checkpoint helper, Core ML vision package
 docs/               implementation notes
 ```
 

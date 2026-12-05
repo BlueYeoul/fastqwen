@@ -8,6 +8,7 @@
 #include "sampler.h"
 #include "tokenizer.h"
 #include "vision.h"
+#include "vision_ane.h"
 
 using namespace fq;
 
@@ -33,7 +34,8 @@ static void usage() {
           "  --report N         print throughput every N tokens during prefill and decode\n"
           "  --mtp              speculative decoding with the model's MTP head (Metal; lossless)\n"
           "  --vision-dump IMG PREFIX [--image-max-tokens N]   preprocess + encode IMG: PREFIX.patches.bin\n"
-          "                     (int32 gh, gw, then float32 patches) and PREFIX.feat.bin (float32 [tokens][hidden])\n");
+          "                     (int32 gh, gw, then float32 patches) and PREFIX.feat.bin (float32 [tokens][hidden]);\n"
+          "                     with --vision-ane PKG the features come from the Core ML (ANE) model\n");
 }
 
 // prints only complete UTF-8 sequences
@@ -57,7 +59,7 @@ struct Utf8Out {
 };
 
 int main(int argc, char** argv) {
-  std::string dir, prompt, system, effort = "high", test_ids, dump, backend = "metal", vis_img, vis_out;
+  std::string dir, prompt, system, effort = "high", test_ids, dump, backend = "metal", vis_img, vis_out, vis_ane;
   int image_max_tokens = 1024;
   bool raw = false, prefill_test = false;
   int max_new = 512, bench = 0, chunk = 4096, prompt_tokens = 0, report = 0;
@@ -105,6 +107,7 @@ int main(int argc, char** argv) {
     else if (a == "--mtp") opt.mtp = true;
     else if (a == "--vision-dump") { vis_img = next(); vis_out = next(); }
     else if (a == "--image-max-tokens") image_max_tokens = std::stoi(next());
+    else if (a == "--vision-ane") vis_ane = next();
     else { usage(); return a == "-h" || a == "--help" ? 0 : 1; }
   }
   if (dir.empty()) { usage(); return 1; }
@@ -125,10 +128,19 @@ int main(int argc, char** argv) {
     o.min_pixels = std::min(o.min_pixels, o.max_pixels);
     FQ_CHECK(preprocess_image(bytes, c, o, px, err), "%s\n", err.c_str());
     std::vector<float> feat;
+    std::unique_ptr<VisionANE> ane;
+    if (!vis_ane.empty()) {
+      ane = VisionANE::open(vis_ane, dir, c, err);
+      FQ_CHECK(ane, "%s\n", err.c_str());
+    }
+    auto enc = [&] {
+      if (ane) FQ_CHECK(ane->encode(px.data.data(), px.gh, px.gw, feat, err), "%s\n", err.c_str());
+      else FQ_CHECK(model.encode_image(px.data.data(), px.gh, px.gw, feat), "no vision tower\n");
+    };
     double t0 = now_s();
-    FQ_CHECK(model.encode_image(px.data.data(), px.gh, px.gw, feat), "no vision tower\n");
+    enc();
     double t1 = now_s();
-    FQ_CHECK(model.encode_image(px.data.data(), px.gh, px.gw, feat), "no vision tower\n");
+    enc();
     fprintf(stderr, "image %dx%d -> patches %dx%d, %zu tokens; encode %.3fs (first %.3fs)\n", px.src_w, px.src_h, px.gh,
             px.gw, feat.size() / c.hidden, now_s() - t1, t1 - t0);
     FILE* fp = fopen((vis_out + ".patches.bin").c_str(), "wb");

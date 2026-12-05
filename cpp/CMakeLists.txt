@@ -26,14 +26,15 @@ add_library(fq_core STATIC
   src/tokenizer.cpp
   src/metal_model.mm
   src/vision.mm
+  src/vision_ane.mm
   src/generate.cpp
   src/chat.cpp
   src/http.cpp
   ${FQ_MSL_H})
 target_include_directories(fq_core PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
-set_source_files_properties(src/metal_model.mm src/vision.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+set_source_files_properties(src/metal_model.mm src/vision.mm src/vision_ane.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 target_link_libraries(fq_core PUBLIC "-framework Accelerate" "-framework Metal" "-framework Foundation"
-  "-framework ImageIO" "-framework CoreGraphics")
+  "-framework ImageIO" "-framework CoreGraphics" "-framework CoreML")
 
 # packaged CLI / server
 add_executable(fastqwen src/fastqwen.cpp)

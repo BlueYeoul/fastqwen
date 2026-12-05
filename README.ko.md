@@ -14,7 +14,7 @@ C++/Objective-C++와 Metal 커널로 처음부터 작성했다. 체크포인트�
 | 컨텍스트 | 기본 64k 토큰 (QSA 희소 어텐션 + DeltaNet이라 길어져도 생성 속도 거의 일정) |
 | 툴 호출 에이전트 루프 | 30회 연속 호출 30/30 정답, 약 19–21 s (프리픽스 캐시 적중 97%) |
 | 프롬프트 캐시 | 마지막 메시지 수정·재생성·분기 전환·중간에 끼어든 다른 요청 뒤에도 대화 캐시 재사용 |
-| 이미지 | GPU 비전 타워: 1024토큰 이미지(기본 상한) 인코딩 약 0.3 s, 다시 보낸 이미지는 프롬프트 캐시 적중 |
+| 이미지 | GPU 비전 타워: 400토큰 이미지 인코딩 약 0.3 s, 1024토큰(기본 상한) 약 1.2 s, 다시 보낸 이미지는 프롬프트 캐시 적중 |
 | 메모리 | 프로세스 4.4 GB + mmap 가중치(GPU 38 GB, n-gram 테이블 17.9 GB는 SSD에서 필요한 부분만 읽음) |
 
 ## 요구 사항
@@ -83,6 +83,8 @@ fastqwen run -m Qwen4-35B-A3B-FP8 --draft mtp
 | `--image-max-tokens N` | 1024 | 이미지당 최대 토큰 (64..16384, 토큰당 32×32 픽셀). 더 큰 이미지는 축소 |
 | `--no-image-urls` | | 이미지를 `data:` URL로만 받음 (서버가 http(s) URL을 내려받지 않음) |
 | `--no-vision` | | 비전 타워를 로드하지 않음 |
+| `--vision-backend B` | gpu | 실험 기능. `ane`: 이미지를 Neural Engine에서 인코딩 ([이미지](#이미지) 참고), `auto`: 엔진이 바쁠 때만 |
+| `--vision-ane PATH` | DIR/vision-ane.mlpackage | `--vision-backend ane\|auto`에 쓸 Core ML 비전 패키지 |
 | `run` 전용: `-p TEXT`, `-f FILE`, `-s TEXT`, `-i FILE`, `--hide-reasoning` | | 한 번 실행할 프롬프트, 파일 프롬프트, 시스템 프롬프트, 첫 메시지에 이미지 첨부(반복 가능), 추론 숨김 |
 
 ## API
@@ -120,6 +122,31 @@ fastqwen run -m Qwen4-35B-A3B-FP8 -i photo.jpg -p "이 이미지의 글자를 �
   800×500 이미지는 400토큰.
 - 인코딩한 이미지는 내용 기준으로 보관(최대 512 MB)하므로 이미지를 다시 보내는 대화는 인코딩과 프롬프트 캐시를 모두
   재사용한다. 같은 자리에 다른 이미지가 오면 캐시된 것으로 혼동하지 않는다.
+
+### Neural Engine 인코딩 (실험 기능)
+
+모델을 서빙하면서 다른 GPU 작업(에이전트, 앱)도 돌리는 머신이라면 비전 타워를 Neural Engine으로 옮길 수 있다. 요청은
+엔진을 잡기 *전에* 이미지를 인코딩하고, 그동안 GPU는 진행 중인 요청의 디코딩을 계속한다. GPU는 비전 타워를 전혀 돌리지
+않는다. Core ML 패키지를 한 번 빌드하고(coremltools는 Python ≤ 3.13 필요) `--vision-backend ane`로 서버를 띄운다:
+
+```bash
+uv venv -p 3.12 /tmp/fq-coreml && uv pip install -p /tmp/fq-coreml coremltools numpy
+/tmp/fq-coreml/bin/python scripts/build_vision_ane.py Qwen4-35B-A3B-FP8 Qwen4-35B-A3B-FP8/vision-ane.mlpackage
+```
+
+```bash
+fastqwen serve -m Qwen4-35B-A3B-FP8 --vision-backend ane
+```
+
+- 패키지에는 네 가지 크기(64, 256, 576, 1024 토큰)가 들어 있고 이미지는 다음 크기로 패딩된다. 더 큰 이미지와, 크기가
+  로드되기 전의 모든 이미지는 GPU가 처리한다. 첫 실행 때 Neural Engine용으로 컴파일한다(넷 다 합쳐 약 2분, 백그라운드).
+  이후 실행에서는 크기당 1초 미만에 로드된다.
+- 측정(M5 Pro): 1024토큰 이미지는 Neural Engine에서 1.9초(GPU 1.2초). 인코딩하는 2초 동안 진행 중인 요청의 디코딩이
+  ~25% 느려지고(메모리 대역폭 공유), 대기 중이던 이미지 요청은 ~1.5초 먼저 시작한다. 메모리 +0.3 GB, 패키지 850 MB.
+- 정확도: Neural Engine은 FP16으로 계산하므로 특징값이 GPU보다 덜 정확하다(상대 오차: 작은 이미지 3%, 1024토큰 7%).
+  이미지 설명과 영수증 OCR은 GPU와 같게 나왔지만, 경계선에 있던 테스트 답 하나가 뒤집혔다(빨간 원과 파란 사각형을
+  "red red"로 읽음). 그래서 실험 기능이고 기본값은 `gpu`다.
+- `auto`는 다른 요청이 생성 중일 때 들어온 요청만 Neural Engine을 쓰고, 그 외에는 더 빠른 GPU를 쓴다.
 
 ## 프롬프트 캐시
 
@@ -225,6 +252,7 @@ cpp/src/
   model.cpp         CPU 엔진 (검증용 기준)
   chat.cpp          chat template, 툴 호출 파싱
   vision.mm         이미지 디코딩 / 리사이즈 → 패치, 이미지 가져오기, 인코딩된 이미지 저장소
+  vision_ane.mm     Neural Engine 비전 타워 (Core ML, 실험 기능)
   http.cpp json.h   최소 HTTP 서버 / JSON
   tokenizer.cpp     tiktoken 호환 BPE
   iopool.h          n-gram 테이블 병렬 읽기
@@ -234,7 +262,7 @@ swift/              Swift + Metal 엔진
 tests/              회귀 테스트
 bench/              툴 호출 벤치
 ref/                NumPy 레퍼런스(qwen4_ref.py, vision_ref.py), 검증용 체크포인트 생성기와 설정
-scripts/            모델 다운로드, 셰이더 생성, 정렬 어긋난 체크포인트 생성
+scripts/            모델 다운로드, 셰이더 생성, 정렬 어긋난 체크포인트 생성, Core ML 비전 패키지
 docs/               구현 노트 (영어 / 한국어)
 ```
 

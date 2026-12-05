@@ -115,7 +115,8 @@ After the prefill optimizations (tensor-op GEMM etc.) and the prompt-cache impro
   18..35 from the column) and a gelu-tanh MLP, and the merger (LayerNorm, each 2×2 block as one 4608-vector, GEMM,
   GELU, GEMM → 2048). The GEMMs are the language model's; the attention (`vis_attn`, bidirectional over the image,
   head dim 72, simdgroup 8×8 matrix products with an online softmax) and the bias / LayerNorm / rope kernels are new.
-  A 1024-token image (4096 patches) encodes in ~0.3 s.
+  A 400-token image (1600 patches) encodes in ~0.3 s, a 1024-token one (4096 patches) in ~1.2 s (the
+  attention is quadratic in patches).
 - **Image tokens in the prompt**: an image part renders as `<|vision_start|><|image_pad|><|vision_end|>` and the pad
   is expanded to one token per merged patch. Those tokens carry *virtual ids* ≥ vocab size, `[base, base + n)`, with
   the base derived from the image's content hash (`ImageStore`). The prefix cache therefore compares images like
@@ -130,6 +131,57 @@ After the prefill optimizations (tensor-op GEMM etc.) and the prompt-cache impro
   For text-only prompts the result is identical to 1D RoPE.
 - **Store**: encodings are cached by content hash up to 512 MB (LRU, never evicting an image of the current request),
   so a conversation that re-sends its images skips both the vision tower and the prefill of the image tokens.
+
+### Neural Engine backend (experimental, `--vision-backend ane|auto`)
+
+Goal: take the vision tower off the GPU on a machine that also runs other GPU work, and let a request encode its
+images while the engine is still decoding the previous one. It is not faster than the GPU.
+
+- **Package** (`scripts/build_vision_ane.py`): the same graph written with coremltools' MIL builder from the
+  safetensors (no PyTorch, no model-repository code), FP16, static shapes. One function per bucket (64 / 256 / 576 /
+  1024 tokens = 256 .. 4096 patches) in one multi-function package sharing the weights; an image is padded to the
+  next bucket and the padding is masked (-1e4) out of the attention. Inputs computed on the CPU, as for the Metal
+  path: patches, the interpolated position grid, rope cos / sin, the mask.
+- **FP16 on the ANE**: the residual stream reaches ~1e4, so its square overflows FP16 in LayerNorm; the graph
+  normalizes x / 64 instead (same result, epsilon scaled). The attention is split into query blocks of 512 rows:
+  4096 patches take 4.6 s as one softmax and 1.75 s in blocks. Variants that should have mattered did not: folding
+  rotate_half into extra projections instead of slicing, and query blocks of 256 or 512, compile to bit-identical
+  results at the same speed; blocks of 1024 are 2× slower.
+- **Placement** (`MLComputePlan`): every op on the ANE (CPU and ANE are the only supported devices), CPU idle. Cost
+  by op: linear 36%, softmax 23%, matmul 15%, add 13%, slice 6%.
+- **Runtime** (`vision_ane.mm`): the package is compiled once to a sibling `.mlmodelc` (rebuilt when the package is
+  newer); each bucket is an `MLModel` with `functionName` and `CPUAndNeuralEngine`, loaded in a background thread at
+  startup. The first load compiles for the ANE (10 / 17 / 32 / 54 s for the four
+  buckets); macOS caches the result and later loads take 0.2 s. Predictions are serialized. The compiled model lives
+  in `~/Library/Caches/fastqwen/`, not next to the package: Core ML refuses `functionName` for a multi-function model
+  loaded from an exFAT volume (same bytes load fine from APFS).
+- **Server**: after a request's images are decoded, and before it waits for the engine lock, images not in the store
+  are encoded on the ANE (`encode_ahead`); with `auto` only if the engine is busy at that moment. The features are
+  added to the store under the lock, as for the GPU path. `ImageStore` is internally locked for the look-ahead
+  check. Images over the largest bucket, buckets not loaded yet, and ANE errors fall back to the GPU.
+- **Accuracy** (vs the Metal encoder, which matches the float64 reference): 448 patches rel 4e-2, median cosine 0.999,
+  minimum 0.975 (low-norm tokens); 4096 patches rel 7e-2, median 0.9987, minimum 0.906. Variants that did not help:
+  LayerNorm on x/16 or x/256 (worse), LayerNorm and softmax spelled out as elementwise ops, softmax normalized after
+  the PV product. End to end (greedy): image descriptions and receipt OCR match the GPU's (one word differed), but the
+  red-circle / blue-square test reads "red red". The GPU server fed the ANE features gives the same answer, so it is
+  the features' precision, not the server path.
+- **Concurrency** (request A decoding 900 tokens, request B with a new 1024-token image sent 3 s in): with
+  `gpu`, B waits, then encodes (1.25 s) and prefills: first token 2.55 s after A ends. With `ane`, B encodes on the
+  ANE (1.9 s) while A decodes at 45–50 instead of ~65 tok/s for those 2 s; B's first token comes 1.0–1.4 s after A
+  ends. Steady-state system memory with the four buckets loaded: +0.2–0.4 GB.
+- **Core AI** (macOS 27, `coreai-core`): the first attempt (standard layout, `batch_matmul` projections,
+  `reduce_mean` LayerNorm) compiled with `--preferred-compute neural-engine` to **zero** Neural Engine regions (the
+  preference is only a hint; part of the graph computed in FP32 via `reduce_mean`'s casts) and ran on the GPU: 0.27 s
+  for 4096 patches, decoding stalled. Re-authored per apple/coreai-models' Neural Engine rules (BC1S `[1, C, 1, S]`
+  layout, 1×1 `conv2d` projections, LayerNorm statistics as 1×1 convs, rotate_half folded into the weights, softmax
+  over the key axis, FP16 constants only) it compiles to a Neural Engine region (inside the MPSGraph delegate's
+  bundle; the delegate's name does not mean GPU) and runs at the Core ML speed (0.089 s vs 0.085 s for 540 patches),
+  with the same error (rel 3.3% vs 3.0%). So it offers nothing over Core ML here.
+- **Where the ANE error comes from**: per block, ANE vs GPU on the same graph differ by 0.6% without the attention and
+  1% with it; GELU as a sigmoid and a spelled-out softmax do not change that. It compounds over 27 blocks. The LayerNorm
+  pre-scale matters on FP16 GPUs, not on the ANE: a fixed x / 64 loses the small values of the early blocks
+  (residual ≤ 25 until block 8, ~700 from block 9, ~11000 after block 26); per-LayerNorm power-of-two scales with
+  inputs up to ~64 bring the Core AI GPU run from rel 0.53 to 5e-3, while the ANE stays at 3%.
 
 ## Development driver
 

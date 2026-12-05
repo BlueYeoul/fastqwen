@@ -20,6 +20,31 @@ uint64_t hash_bytes(const void* p, size_t n, uint64_t h) {
   return h;
 }
 
+void vision_grid(const float* pe, int side, int D, int gh, int gw, int m, float* pos, uint32_t* rc) {
+  auto linspace = [&](int n) {
+    std::vector<float> r(n);
+    for (int i = 0; i < n; i++) r[i] = n == 1 ? 0.f : (float)i * (side - 1) / (n - 1);
+    return r;
+  };
+  std::vector<float> hy = linspace(gh), wx = linspace(gw);
+  int k = 0;
+  for (int br = 0; br < gh / m; br++)
+    for (int bc = 0; bc < gw / m; bc++)
+      for (int r = 0; r < m; r++)
+        for (int cc = 0; cc < m; cc++, k++) {
+          int y = br * m + r, x = bc * m + cc;
+          rc[2 * k] = y;
+          rc[2 * k + 1] = x;
+          int y0 = (int)hy[y], x0 = (int)wx[x], y1 = std::min(y0 + 1, side - 1), x1 = std::min(x0 + 1, side - 1);
+          float dy = hy[y] - y0, dx = wx[x] - x0;
+          float w00 = (1 - dy) * (1 - dx), w01 = (1 - dy) * dx, w10 = dy * (1 - dx), w11 = dy * dx;
+          const float *a = pe + (size_t)(y0 * side + x0) * D, *b = pe + (size_t)(y0 * side + x1) * D,
+                      *c = pe + (size_t)(y1 * side + x0) * D, *d = pe + (size_t)(y1 * side + x1) * D;
+          float* o = pos + (size_t)k * D;
+          for (int j = 0; j < D; j++) o[j] = w00 * a[j] + w01 * b[j] + w10 * c[j] + w11 * d[j];
+        }
+}
+
 namespace {
 
 // Qwen2-VL smart_resize: both sides multiples of `f`, pixel count within [lo, hi], aspect ratio kept
@@ -212,6 +237,7 @@ bool fetch_image(const std::string& url, std::string& bytes, std::string& err, b
 }
 
 const ImageEntry* ImageStore::find(uint64_t key) {
+  std::lock_guard<std::mutex> g(mu_);
   auto it = byKey_.find(key);
   if (it == byKey_.end()) return nullptr;
   ImageEntry& e = byBase_.at(it->second);
@@ -221,6 +247,7 @@ const ImageEntry* ImageStore::find(uint64_t key) {
 }
 
 const ImageEntry& ImageStore::add(uint64_t key, int gh, int gw, std::vector<float> feat) {
+  std::lock_guard<std::mutex> g(mu_);
   int n = gh * gw;
   // base from the content hash; on overlap with another image move past it (a different image never shares ids
   // with one still in the store)
@@ -266,6 +293,7 @@ const ImageEntry& ImageStore::add(uint64_t key, int gh, int gw, std::vector<floa
 
 const ImageEntry* ImageStore::lookup(int id, int* k) const {
   if (id < vocab_) return nullptr;
+  std::lock_guard<std::mutex> g(mu_);
   auto it = byBase_.upper_bound(id);
   if (it == byBase_.begin()) return nullptr;
   const ImageEntry& e = std::prev(it)->second;

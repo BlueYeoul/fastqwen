@@ -98,8 +98,8 @@ temp 1.0 × 3 seeds (기본 설정): 90/90 PASS, 평균 24.8 s (깊이 1 때 27.
   1536 → 1152 GEMM, 학습된 48×48 위치 격자는 CPU에서 bilinear 보간(align corners). 이어서 pre-LN 블록 27개(16헤드
   어텐션 + 2D 로터리 임베딩: 주파수 0..17은 패치 행, 18..35는 열 / gelu-tanh MLP)와 merger(LayerNorm, 2×2 블록을
   4608 벡터 하나로, GEMM, GELU, GEMM → 2048). GEMM은 언어 모델 것을 쓰고, 어텐션(`vis_attn`: 이미지 안 양방향, head
-  dim 72, simdgroup 8×8 행렬곱 + online softmax)과 bias / LayerNorm / rope 커널을 새로 넣었다. 1024토큰 이미지(패치
-  4096개) 인코딩 약 0.3 s.
+  dim 72, simdgroup 8×8 행렬곱 + online softmax)과 bias / LayerNorm / rope 커널을 새로 넣었다. 400토큰 이미지(패치
+  1600개) 인코딩 약 0.3 s, 1024토큰(패치 4096개)은 약 1.2 s(어텐션이 패치 수의 제곱).
 - **프롬프트 안의 이미지 토큰**: 이미지 파트는 `<|vision_start|><|image_pad|><|vision_end|>`로 렌더링되고 pad는 merge된
   패치당 토큰 하나로 늘어난다. 이 토큰들은 vocab 크기 이상의 *가상 id* `[base, base + n)`를 갖고, base는 이미지 내용
   해시에서 정한다(`ImageStore`). 그래서 프리픽스 캐시가 이미지를 텍스트처럼 비교한다: 같은 이미지는 일치하고 다른
@@ -112,6 +112,50 @@ temp 1.0 × 3 seeds (기본 설정): 90/90 PASS, 평균 24.8 s (깊이 1 때 27.
   텍스트만 있으면 1D RoPE와 결과가 같다.
 - **저장소**: 인코딩은 내용 해시로 512 MB까지 보관(LRU, 현재 요청의 이미지는 내보내지 않음)하므로 이미지를 다시 보내는
   대화는 비전 타워와 이미지 토큰 프리필을 모두 건너뛴다.
+
+### Neural Engine 백엔드 (실험 기능, `--vision-backend ane|auto`)
+
+목표: 다른 GPU 작업도 도는 머신에서 비전 타워를 GPU에서 빼고, 엔진이 이전 요청을 디코딩하는 동안 다음 요청이 이미지를
+인코딩하게 하는 것. GPU보다 빠르지는 않다.
+
+- **패키지** (`scripts/build_vision_ane.py`): 같은 그래프를 coremltools MIL 빌더로 safetensors에서 직접 작성(PyTorch,
+  모델 저장소 코드 없음). FP16, 정적 shape. 버킷(64 / 256 / 576 / 1024 토큰 = 256 .. 4096 패치)마다 함수 하나씩, 가중치를
+  공유하는 멀티 함수 패키지 하나. 이미지는 다음 버킷으로 패딩하고 패딩은 어텐션에서 마스킹(-1e4)한다. 입력은 Metal
+  경로처럼 CPU에서 계산: 패치, 보간한 위치 그리드, rope cos / sin, 마스크.
+- **ANE의 FP16**: residual이 ~1e4까지 커져 LayerNorm에서 제곱이 FP16을 넘친다. 그래서 x / 64를 정규화한다(결과 동일,
+  epsilon 스케일). 어텐션은 512행 쿼리 블록으로 나눈다: 4096 패치가 softmax 하나로는 4.6초, 블록으로는 1.75초.
+  효과가 있을 법했던 변형들은 차이가 없었다: rotate_half를 슬라이스 대신 추가 projection으로 접기, 쿼리 블록 256 / 512는
+  비트 단위로 같은 결과에 같은 속도로 컴파일된다. 블록 1024는 2배 느리다.
+- **배치** (`MLComputePlan`): 모든 연산이 ANE(지원 장치는 CPU와 ANE뿐), CPU는 놀고 있음. 연산별 비용: linear 36%,
+  softmax 23%, matmul 15%, add 13%, slice 6%.
+- **런타임** (`vision_ane.mm`): 패키지는 `.mlmodelc`로 한 번 컴파일(패키지가 더 새로우면 다시)하고, 버킷마다
+  `functionName`과 `CPUAndNeuralEngine`으로 `MLModel`을 만들어 시작 시 백그라운드 스레드에서 로드한다. 첫 로드는 ANE용
+  컴파일(버킷 넷이 10 / 17 / 32 / 54초), macOS가 결과를 캐시해 이후 로드는 0.2초. 예측은 직렬화한다. 컴파일된 모델은
+  패키지 옆이 아니라 `~/Library/Caches/fastqwen/`에 둔다: Core ML은 exFAT 볼륨에서 읽은 멀티 함수 모델에 `functionName`을
+  거부한다(같은 바이트가 APFS에서는 잘 로드됨).
+- **서버**: 요청의 이미지를 디코딩한 뒤, 엔진 락을 기다리기 전에 저장소에 없는 이미지를 ANE에서 인코딩한다
+  (`encode_ahead`). `auto`면 그 순간 엔진이 바쁠 때만. 특징값은 GPU 경로처럼 락 안에서 저장소에 넣는다. `ImageStore`는
+  미리 확인할 수 있게 내부 락을 갖는다. 가장 큰 버킷보다 큰 이미지, 아직 로드 안 된 버킷, ANE 오류는 GPU로 넘어간다.
+- **정확도** (float64 레퍼런스와 일치하는 Metal 인코더 대비): 448 패치 rel 4e-2, 코사인 중앙값 0.999, 최소 0.975(노름이
+  작은 토큰). 4096 패치 rel 7e-2, 중앙값 0.9987, 최소 0.906. 도움이 안 된 변형: LayerNorm을 x/16이나 x/256으로(더 나쁨),
+  LayerNorm과 softmax를 원소별 연산으로 풀어 쓰기, softmax 정규화를 PV 곱 뒤로 미루기. 종단 간(greedy): 이미지 설명과
+  영수증 OCR은 GPU와 같았지만(한 단어 차이) 빨간 원 / 파란 사각형 테스트는 "red red"로 읽는다. GPU 서버에 ANE 특징값을
+  넣어도 같은 답이 나오므로 서버 경로가 아니라 특징값 정밀도 문제다.
+- **동시성** (요청 A가 900토큰 디코딩, 3초 후 새 1024토큰 이미지를 담은 요청 B): `gpu`면 B는 기다렸다가 인코딩(1.25초)과
+  프리필을 해서 A가 끝나고 2.55초 뒤 첫 토큰. `ane`면 B가 ANE에서 인코딩(1.9초)하는 2초 동안 A는 ~65 대신 45–50 tok/s,
+  B의 첫 토큰은 A가 끝나고 1.0–1.4초 뒤. 버킷 넷을 로드한 상태의 시스템 메모리: +0.2–0.4 GB.
+- **Core AI** (macOS 27, `coreai-core`): 첫 시도(표준 레이아웃, `batch_matmul` projection, `reduce_mean` LayerNorm)는
+  `--preferred-compute neural-engine`으로 컴파일해도 Neural Engine 영역이 **0개**였다(이 옵션은 힌트일 뿐이고,
+  `reduce_mean`의 cast 때문에 그래프 일부가 FP32로 계산됨). 그래서 GPU에서 돌았다: 4096 패치 0.27초, 디코딩 정지.
+  apple/coreai-models의 Neural Engine 규칙대로 다시 작성하면(BC1S `[1, C, 1, S]` 레이아웃, 1×1 `conv2d` projection,
+  LayerNorm 통계를 1×1 conv로, rotate_half를 가중치에 접기, softmax를 키 축으로, FP16 상수만) Neural Engine 영역으로
+  컴파일되고(MPSGraph 델리게이트 번들 안에 들어감, 델리게이트 이름이 GPU를 뜻하지 않음) Core ML과 같은 속도(540 패치
+  0.089초 대 0.085초), 같은 오차(rel 3.3% 대 3.0%)로 돈다. 여기서는 Core ML보다 나은 점이 없다.
+- **ANE 오차의 출처**: 같은 그래프의 ANE와 GPU 결과가 블록당 어텐션 없이 0.6%, 어텐션 포함 1% 다르다. GELU를 sigmoid로
+  쓰거나 softmax를 풀어 써도 그대로다. 이것이 27블록에 걸쳐 쌓인다. LayerNorm 사전 스케일은 FP16 GPU에서는 중요하지만
+  ANE에서는 아니다: 고정 x / 64는 초반 블록의 작은 값을 잃는다(residual이 블록 8까지 ≤ 25, 블록 9부터 ~700, 블록 26 뒤
+  ~11000). LayerNorm마다 입력이 ~64까지 오도록 2의 거듭제곱 스케일을 주면 Core AI GPU 실행이 rel 0.53에서 5e-3이 되지만
+  ANE는 3%에 머문다.
 
 ## 개발용 실행
 

@@ -17,6 +17,7 @@
 #include "metal_model.h"
 #include "tokenizer.h"
 #include "vision.h"
+#include "vision_ane.h"
 
 using namespace fq;
 
@@ -48,6 +49,11 @@ static void usage(FILE* f) {
           "      --no-warmup          skip the warm-up pass at startup\n"
           "      --image-max-tokens N max tokens per image, 64..16384 (default 1024; larger images are downscaled)\n"
           "      --no-vision          do not load the vision tower (text only)\n"
+          "      --vision-backend B   gpu | ane | auto (default gpu). Experimental: ane encodes images on the Neural\n"
+          "                           Engine (Core ML) before the request takes the engine, so decoding goes on\n"
+          "                           meanwhile; auto does so only while the engine is busy\n"
+          "      --vision-ane PATH    Core ML vision package (default DIR/vision-ane.mlpackage; build it with\n"
+          "                           scripts/build_vision_ane.py)\n"
           "\n"
           "sampling (defaults; requests may override):\n"
           "      --temp T             temperature (default 1.0, 0 = greedy)\n"
@@ -83,6 +89,7 @@ struct Settings {
   long long seed = -1;
   bool warmup = true, hide_reasoning = false, vision = true, image_urls = true;
   int image_max_tokens = 1024;
+  std::string vision_backend = "gpu", vision_ane;
   std::vector<std::string> images;
   DenseFP8 dense = DenseFP8::Main;
 };
@@ -99,7 +106,9 @@ struct Runtime {
   std::unique_ptr<Tokenizer> tok;
   std::unique_ptr<Generator> gen;
   std::unique_ptr<ImageStore> images;  // encoded images (guarded by mu)
+  std::unique_ptr<VisionANE> ane;  // vision tower on the Neural Engine (--vision-backend ane|auto)
   std::mutex mu;  // one generation at a time (single sequence engine)
+  std::atomic<bool> busy{false};  // mu is held
   std::atomic<bool> ready{false};
   std::atomic<int> waiting{0};
   std::string model_id;
@@ -187,6 +196,18 @@ struct Runtime {
     if (eng->has_vision()) {
       images = std::make_unique<ImageStore>(eng->cfg().vocab);
       eng->set_image_store(images.get());
+      if (S.vision_backend != "gpu") {
+        std::string path = S.vision_ane.empty() ? S.dir + "/vision-ane.mlpackage" : S.vision_ane, err;
+        ane = VisionANE::open(path, S.dir, eng->cfg(), err);
+        if (!ane) {
+          fprintf(stderr, "[fq] warning: vision ANE backend unavailable (%s); images are encoded on the GPU\n",
+                  err.c_str());
+        } else {  // load (and on first use compile) the buckets in the background; until then the GPU encodes
+          fprintf(stderr, "[fq] vision backend %s: %s (images up to %d tokens)\n", S.vision_backend.c_str(),
+                  path.c_str(), ane->max_tokens());
+          std::thread([a = ane.get()] { a->prepare(); }).detach();
+        }
+      }
     }
     if (S.warmup) {
       // one prompt-sized pass pages the weights in and touches most experts, so the first request runs warm
@@ -235,6 +256,7 @@ struct PendingImage {
   uint64_t key = 0;
   ImagePatches px;
   int tokens = 0;
+  std::vector<float> feat;  // encoded ahead of the engine lock (Neural Engine), else empty
 };
 
 struct ImageError : std::runtime_error {
@@ -288,6 +310,25 @@ static size_t expanded_size(const std::vector<int>& ids, const std::vector<Pendi
   return n;
 }
 
+// Neural Engine path: encode the new images of a request before it takes the engine, so the GPU keeps decoding the
+// running request meanwhile. With `auto`, only while the engine is busy (when it is idle the GPU is faster). Images
+// the ANE cannot take (too large, bucket still loading, error) are left to the GPU.
+static void encode_ahead(Runtime& R, std::vector<PendingImage>& imgs) {
+  if (!R.ane || imgs.empty()) return;
+  if (R.S.vision_backend == "auto" && !R.busy) return;
+  for (auto& p : imgs) {
+    if (p.tokens > R.ane->max_tokens() || !R.ane->ready(p.tokens) || R.images->contains(p.key)) continue;
+    std::string err;
+    double t0 = now_s();
+    if (!R.ane->encode(p.px.data.data(), p.px.gh, p.px.gw, p.feat, err)) {
+      fprintf(stderr, "[fq] vision ANE: %s; using the GPU\n", err.c_str());
+      p.feat.clear();
+      continue;
+    }
+    fprintf(stderr, "[fq] image of %d tokens encoded on the ANE in %.2fs\n", p.tokens, now_s() - t0);
+  }
+}
+
 // encode the images not in the store yet and replace each <|image_pad|> by the image's virtual ids. Caller holds R.mu.
 static std::vector<int> expand_images(Runtime& R, const std::vector<int>& ids, std::vector<PendingImage>& imgs,
                                       double* t_encode = nullptr) {
@@ -299,8 +340,9 @@ static std::vector<int> expand_images(Runtime& R, const std::vector<int>& ids, s
   for (auto& p : imgs) {
     const ImageEntry* e = R.images->find(p.key);
     if (!e) {
-      std::vector<float> feat;
-      FQ_CHECK(R.eng->encode_image(p.px.data.data(), p.px.gh, p.px.gw, feat), "encode_image failed\n");
+      std::vector<float> feat = std::move(p.feat);
+      if (feat.empty())
+        FQ_CHECK(R.eng->encode_image(p.px.data.data(), p.px.gh, p.px.gw, feat), "encode_image failed\n");
       e = &R.images->add(p.key, p.px.gh / c.vis.merge, p.px.gw / c.vis.merge, std::move(feat));
     }
     ents.push_back(e);
@@ -530,9 +572,15 @@ void complete(Runtime& R, const Json& req, HttpConn& c, bool chat) {
     }
   };
 
+  encode_ahead(R, imgs);
   R.waiting++;
   std::unique_lock<std::mutex> lock(R.mu);
   R.waiting--;
+  struct Busy {
+    std::atomic<bool>& b;
+    explicit Busy(std::atomic<bool>& x) : b(x) { b = true; }
+    ~Busy() { b = false; }
+  } busy(R.busy);
   if (c.peer_closed()) return;  // client gave up while queued
   double t_img = 0;
   ids = expand_images(R, ids, imgs, &t_img);
@@ -940,6 +988,8 @@ int main(int argc, char** argv) {
     else if (a == "--image-max-tokens") S.image_max_tokens = (int)num();
     else if (a == "--no-image-urls") S.image_urls = false;
     else if (a == "--no-vision") S.vision = false;
+    else if (a == "--vision-backend") S.vision_backend = next();
+    else if (a == "--vision-ane") S.vision_ane = next();
     else if (a == "-h" || a == "--help") { usage(stdout); return 0; }
     else if (a == "--version") { printf("fastqwen %s\n", kVersion); return 0; }
     else { fprintf(stderr, "unknown option: %s\n\n", a.c_str()); usage(stderr); return 1; }
@@ -954,6 +1004,10 @@ int main(int argc, char** argv) {
   if (S.cache_lanes < 1 || S.cache_lanes > 4) { fprintf(stderr, "--cache-lanes: 1..4\n"); return 1; }
   if (S.effort != "off" && S.effort != "low" && S.effort != "high" && S.effort != "xhigh") {
     fprintf(stderr, "--reasoning-effort: off | low | high | xhigh\n");
+    return 1;
+  }
+  if (S.vision_backend != "gpu" && S.vision_backend != "ane" && S.vision_backend != "auto") {
+    fprintf(stderr, "--vision-backend: gpu | ane | auto\n");
     return 1;
   }
   if (S.image_max_tokens < 64 || S.image_max_tokens > 16384) { fprintf(stderr, "--image-max-tokens: 64..16384\n"); return 1; }
