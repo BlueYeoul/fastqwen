@@ -113,6 +113,7 @@ struct Runtime {
   std::atomic<int> waiting{0};
   std::string model_id;
   bool spec = false;
+  std::atomic<long> n_gpu_errors{0};
   std::atomic<long> n_requests{0}, n_prompt_tokens{0}, n_cached_tokens{0}, n_gen_tokens{0};
   double t_start = now_s();
 
@@ -583,7 +584,32 @@ void complete(Runtime& R, const Json& req, HttpConn& c, bool chat) {
   } busy(R.busy);
   if (c.peer_closed()) return;  // client gave up while queued
   double t_img = 0;
-  ids = expand_images(R, ids, imgs, &t_img);
+  const std::vector<int> ids0 = ids;  // before image expansion (kept for a retry)
+  int fed = 0;  // tokens handed to the parser (a retry is only possible before the first)
+  bool streaming = false;
+  // A GPU failure (in practice: the system ran out of memory for the GPU's working set) resets the engine and its
+  // prompt cache. Before any output the request is retried once after a pause; otherwise it fails with 503 and the
+  // server goes on.
+  auto gpu_failed = [&](const GpuError& e, int attempt) {
+    R.gen->recover();
+    R.n_gpu_errors++;
+    bool retry = attempt == 0 && fed == 0 && !broken && !c.peer_closed();
+    fprintf(stderr, "[fq] GPU error: %s; engine and prompt cache reset, %s | %s\n", e.what(),
+            retry ? "retrying the request" : "request failed", R.mem_line().c_str());
+    if (retry) {
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      return true;
+    }
+    return false;
+  };
+  for (int attempt = 0;; attempt++) {
+    try {
+      ids = expand_images(R, ids0, imgs, &t_img);
+      break;
+    } catch (const GpuError& e) {
+      if (!gpu_failed(e, attempt)) throw ApiError(503, std::string("GPU error: ") + e.what(), "server_error");
+    }
+  }
   if (!imgs.empty()) {
     int nt = 0;
     for (auto& p : imgs) nt += p.tokens;
@@ -593,6 +619,7 @@ void complete(Runtime& R, const Json& req, HttpConn& c, bool chat) {
   }
   if (P.stream) {
     if (!c.begin_stream(200, "text/event-stream")) return;
+    streaming = true;
     if (chat) {
       Json d = Json::object();
       d.set("role", Json::string("assistant"));
@@ -601,7 +628,11 @@ void complete(Runtime& R, const Json& req, HttpConn& c, bool chat) {
     }
   }
   int n = 0;
-  GenResult res = R.gen->run(ids, P.smp, P.max_tokens, P.depth, [&](int t) {
+  GenResult res;
+  for (int attempt = 0;; attempt++) {
+    try {
+      res = R.gen->run(ids, P.smp, P.max_tokens, P.depth, [&](int t) {
+    fed++;
     bool more = parser.feed(t);
     if (P.stream) {
       flush();
@@ -611,7 +642,24 @@ void complete(Runtime& R, const Json& req, HttpConn& c, bool chat) {
       return false;
     }
     return more;
-  }, P.p_min);
+      }, P.p_min);
+      break;
+    } catch (const GpuError& e) {
+      if (gpu_failed(e, attempt)) continue;
+      lock.unlock();
+      std::string msg = std::string("GPU error: ") + e.what();
+      if (!streaming) throw ApiError(503, msg, "server_error");
+      flush();
+      Json err = Json::object(), o = Json::object();
+      o.set("message", Json::string(msg));
+      o.set("type", Json::string("server_error"));
+      err.set("error", o);
+      sse(err);
+      c.chunk("data: [DONE]\n\n");
+      c.end_stream();
+      return;
+    }
+  }
   lock.unlock();
   parser.finish();
 
@@ -752,6 +800,7 @@ void handle(Runtime& R, const HttpRequest& rq, HttpConn& c) {
              "fastqwen_" + name + " " + buf + "\n";
       };
       g("requests_total", "completed generation requests", "counter", (double)R.n_requests);
+      g("gpu_errors_total", "GPU command-buffer failures (engine reset each time)", "counter", (double)R.n_gpu_errors);
       g("requests_waiting", "requests queued for the engine", "gauge", R.waiting);
       g("prompt_tokens_total", "prompt tokens", "counter", (double)R.n_prompt_tokens);
       g("prompt_tokens_cached_total", "prompt tokens served from the prefix cache", "counter", (double)R.n_cached_tokens);
@@ -894,6 +943,7 @@ static int run_chat(Runtime& R) {
       ids = expand_images(R, ids, imgs, &t_img);
       if (!imgs.empty()) fprintf(stderr, "%s[%zu image(s) encoded in %.2fs]%s\n", dim, imgs.size(), t_img, rst);
     } catch (const std::exception& e) {
+      if (dynamic_cast<const GpuError*>(&e)) R.gen->recover();
       fprintf(stderr, "error: %s\n", e.what());
       if (oneshot) return 1;
       messages.arr.pop_back();
@@ -902,7 +952,9 @@ static int run_chat(Runtime& R) {
     ChatParser parser(*R.tok, R.S.effort != "off", false, {});
     bool inReasoning = false;
     smp.seen.clear();
-    GenResult res = R.gen->run(ids, smp, max_tokens, R.spec ? R.S.draft_max : 0, [&](int t) {
+    GenResult res;
+    try {
+    res = R.gen->run(ids, smp, max_tokens, R.spec ? R.S.draft_max : 0, [&](int t) {
       parser.feed(t);
       std::string r = parser.take_reasoning(), c = parser.take_content();
       if (!r.empty() && !R.S.hide_reasoning) {
@@ -916,6 +968,14 @@ static int run_chat(Runtime& R) {
       fflush(stdout);
       return true;
     });
+    } catch (const GpuError& e) {
+      R.gen->recover();
+      fprintf(stderr, "%s\nerror: GPU error: %s (engine reset; the system may be short of memory: %s)%s\n", rst,
+              e.what(), R.mem_line().c_str(), rst);
+      if (oneshot) return 1;
+      messages.arr.pop_back();
+      continue;
+    }
     parser.finish();
     std::string c = parser.take_content();
     if (inReasoning) fputs(rst, stdout);

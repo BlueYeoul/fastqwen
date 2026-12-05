@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,12 @@
   } while (0)
 
 namespace fq {
+
+// A GPU command buffer failed at run time (typically kIOGPUCommandBufferCallbackErrorOutOfMemory when the system runs
+// short of memory). The engine's state is undefined afterwards: Engine::recover() before using it again.
+struct GpuError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 
 inline double now_s() {
   using namespace std::chrono;

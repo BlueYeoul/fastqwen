@@ -179,6 +179,13 @@ fastqwen serve -m Qwen4-35B-A3B-FP8 --vision-backend ane
 - **footprint**: 프로세스에 귀속되는 메모리 = FP8 재양자화 사본 + 쓰인 KV + 상태(재귀 상태, 추측 디코딩 체크포인트, 캐시 스냅샷) + 스크래치.
 - **system**: Activity Monitor 기준 used / file cache / available과 메모리 압력.
 
+**메모리가 부족할 때.** GPU에 매핑된 38 GB 가중치는 wired 메모리가 아니라 파일 페이지다. 다른 앱이 나머지 RAM을
+가져가면 macOS가 그중 일부를 내보내고, 그 페이지를 다시 올리지 못한 GPU 패스는 실패한다
+(`kIOGPUCommandBufferCallbackErrorOutOfMemory`). 그러면 서버는 엔진과 프롬프트 캐시를 리셋하고(메모리 줄과 함께
+`[fq] GPU error: ...`로 기록, `/metrics`의 `gpu_errors_total`), 아직 아무것도 보내지 않았으면 2초 뒤 요청을 한 번 다시
+시도하며, 아니면 그 요청만 503으로 실패시킨다(스트리밍이면 `error` 이벤트). 서버는 계속 동작한다. 64 GB Mac에서는 모델
+외에 ~8 GB의 여유(Activity Monitor 메모리 압력 녹색)를 남겨 두자.
+
 ## 성능
 
 M5 Pro, `--draft mtp` 기본 설정.

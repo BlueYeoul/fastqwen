@@ -450,3 +450,4 @@ DeltaNet layers have a fixed-size state, and the 10 full-attention layers attend
 | `FQ_LOGIT_MB=N` | Cap of the all-logits buffer used by `--dump` (default 64) |
 | `FQ_PLE_IO=N`, `FQ_NO_PREFETCH=1`, `FQ_PLE_STAT=1` | n-gram table: I/O threads (0 = sequential), no prefetch, read statistics |
 | `FQ_MTP_EVAL=1` | Teacher-forced MTP draft accuracy |
+| `FQ_FAIL_GPU=N[,M...]` | Fail the N-th (M-th, ...) GPU command buffer waited for, to exercise the GPU-error recovery |

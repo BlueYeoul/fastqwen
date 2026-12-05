@@ -377,3 +377,4 @@ MoE (top-8 + shared expert, FP8 E4M3 128×128 블록 스케일), QSA 인덱서(t
 | `FQ_LOGIT_MB=N` | `--dump`에서 쓰는 all-logits 버퍼 상한 (기본 64) |
 | `FQ_PLE_IO=N`, `FQ_NO_PREFETCH=1`, `FQ_PLE_STAT=1` | n-gram 테이블: I/O 스레드 수 (0 = 순차), 미리 읽기 끔, 읽기 통계 |
 | `FQ_MTP_EVAL=1` | teacher-forced MTP 초안 정확도 |
+| `FQ_FAIL_GPU=N[,M...]` | 기다린 GPU 커맨드 버퍼 중 N번째(M번째, ...)를 실패시켜 GPU 오류 복구 경로를 시험 |

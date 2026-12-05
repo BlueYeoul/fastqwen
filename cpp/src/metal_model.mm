@@ -124,6 +124,7 @@ class MetalModel : public Engine {
   MetalModel(const std::string& dir, const Options& opt);
   const Config& cfg() const override { return c_; }
   void reset() override;
+  void recover() override;
   void forward(const int* ids, int T, std::vector<float>& logits, bool all_logits) override {
     run(ids, T, logits, all_logits, true);
   }
@@ -320,10 +321,29 @@ class MetalModel : public Engine {
   std::map<std::string, double> profT_;
   int profN_ = 0;
   double profLast_ = 0;
+  // wait for a command buffer; a failure (e.g. the GPU could not make its memory resident) throws GpuError.
+  // FQ_FAIL_GPU=N[,M...] (debug) fails the N-th (M-th, ...) command buffer waited for, to test the recovery path.
+  std::vector<long> failAt_ = [] {
+    std::vector<long> v;
+    if (const char* f = getenv("FQ_FAIL_GPU"))
+      for (const char* p = f; *p;) {
+        v.push_back(strtol(p, (char**)&p, 10));
+        if (*p == ',') p++; else break;
+      }
+    return v;
+  }();
+  long nWait_ = 0;
+  void wait(id<MTLCommandBuffer> cb) {
+    [cb waitUntilCompleted];
+    nWait_++;
+    bool inject = std::find(failAt_.begin(), failAt_.end(), nWait_) != failAt_.end();
+    if (cb.error || inject)
+      throw GpuError(inject ? "injected failure (FQ_FAIL_GPU)" : cb.error.localizedDescription.UTF8String);
+  }
   void split(__strong id<MTLCommandBuffer>& cb, Enc& e, const char* name) {
     [e.e endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
+    wait(cb);
     if (profPre_) {
       double t = now_s();
       profT_[name] += t - profLast_;
@@ -828,7 +848,7 @@ bool MetalModel::save_snapshot(int slot) {
       applyRestore(e);
       [e.e endEncoding];
       [cb commit];
-      [cb waitUntilCompleted];
+      wait(cb);
     }
   }
   int NL = c.n_layers;
@@ -891,6 +911,12 @@ void MetalModel::set_lane(int l) {
   lane_ = l;
   pendingRestore_ = -1;
   specT_ = 0;
+}
+
+void MetalModel::recover() {
+  for (auto& sn : snaps_) sn.valid = false;
+  for (auto& h : laneHist_) h.clear();
+  reset();
 }
 
 void MetalModel::reset() {
@@ -1130,7 +1156,7 @@ void MetalModel::moePrefill(__strong id<MTLCommandBuffer>& cb, Enc& e, const MoW
   e.elems("row_sigmoid_scale", T * c.hidden);
   [e.e endEncoding];
   [cb commit];
-  [cb waitUntilCompleted];
+  wait(cb);
   const float* lg = (const float*)bLogitsE.contents;
   std::vector<std::vector<std::tuple<int, float, int>>> toks(E);  // (token, weight, slot)
   std::vector<float> p(E);
@@ -1480,8 +1506,7 @@ bool MetalModel::encode_image(const float* px, int gh, int gw, std::vector<float
     biasAct(bOut, W.m2b, O, (long)M * O, 0);
     [e.e endEncoding];
     [cb commit];
-    [cb waitUntilCompleted];
-    FQ_CHECK(!cb.error, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
+    wait(cb);
     const float* r = (const float*)bOut.contents;
     out.assign(r, r + (size_t)M * O);
   }
@@ -1581,11 +1606,10 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
     [e.e endEncoding];
     tEnc = now_s();
     [cb commit];
-    [cb waitUntilCompleted];
+    wait(cb);
     if (prof_ && !profPre_ && T == 1) profT_["lm_head"] += cb.GPUEndTime - cb.GPUStartTime;
     if (profPre_ && T > kFusedT) profT_["lm_head"] += now_s() - profLast_;
     if (timing_ && T <= 4) { tGpu_ += cb.GPUEndTime - cb.GPUStartTime; tWall_ += now_s() - tRun0; tEnc_ += tEnc - tRun0; nRun_++; }
-    FQ_CHECK(!cb.error, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
     const float* lp = (const float*)bLogits.contents;
     logits.assign(lp, lp + (size_t)To * c.vocab);
     for (int r = 0; r < evalN_; r++) {  // row r: position pos0+j0+r-1, next token ids[j0+r] -> predicts ids[j0+r+1]
@@ -1632,9 +1656,8 @@ int MetalModel::mtp_draft(const int* toks, int n, int* drafts, int k, float p_mi
       linear(e, head, bMixed, 0, bLogits, 0, 1);
       [e.e endEncoding];
       [cb commit];
-      [cb waitUntilCompleted];
-      FQ_CHECK(!cb.error, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
-      const float* lp = (const float*)bLogits.contents;
+      wait(cb);
+        const float* lp = (const float*)bLogits.contents;
       int d = (int)(std::max_element(lp, lp + draftVocab_) - lp);
       if (j == 0) first = d;
       if (drafts) drafts[j] = d;

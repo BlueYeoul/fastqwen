@@ -29,6 +29,11 @@ class Generator {
   GenResult run(const std::vector<int>& prompt, Sampler& smp, int max_tokens, int depth,
                 const std::function<bool(int)>& on_token, float p_min = -1.f);
   int max_depth() const { return depth_; }
+  // after a GpuError: forget the prefix cache and reset the engine (every lane and snapshot)
+  void recover() {
+    for (Snap& s : snaps_) s.toks.clear();
+    e_.recover();
+  }
 
   // tokens that can still be generated after a prompt of n tokens
   int room(int n_prompt) const { return e_.max_context() - n_prompt - depth_ - 2; }

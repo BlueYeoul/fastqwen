@@ -186,6 +186,13 @@ Logged at startup and with every request; also available from `GET /memory` and 
 - **footprint**: memory owned by the process = FP8 re-quantized copies + written KV + states (recurrent states, speculative-decoding checkpoints, cache snapshots) + scratch.
 - **system**: used / file cache / available as in Activity Monitor, and the memory pressure level.
 
+**Running short of memory.** The 38 GB of GPU-mapped weights are file pages, not wired memory: when other apps take
+the rest of the RAM, macOS evicts some of them, and a GPU pass that cannot bring them back fails
+(`kIOGPUCommandBufferCallbackErrorOutOfMemory`). The server then resets the engine and its prompt cache (logged as
+`[fq] GPU error: ...` with the memory line, counted in `/metrics` as `gpu_errors_total`), retries the request once
+after 2 s if nothing was sent yet, and otherwise fails that request with 503 (an `error` event when streaming); it
+keeps serving. Keep ~8 GB available beyond the model on a 64 GB Mac (Activity Monitor's memory pressure green).
+
 ## Performance
 
 M5 Pro, defaults with `--draft mtp`.

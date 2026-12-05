@@ -109,6 +109,8 @@ class Engine {
   virtual ~Engine() = default;
   virtual const Config& cfg() const = 0;
   virtual void reset() = 0;
+  // after a GpuError: drop every cached state (all lanes, all snapshots) so the next request starts clean
+  virtual void recover() { reset(); }
   // Feed T tokens; returns logits for the last token (or all T if all_logits) in `logits` ([T or 1][vocab]).
   virtual void forward(const int* ids, int T, std::vector<float>& logits, bool all_logits = false) = 0;
 
