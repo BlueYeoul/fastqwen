@@ -1,5 +1,7 @@
 # FastQwen
 
+**English** | [한국어](README.ko.md)
+
 **A dependency-free inference engine and OpenAI-compatible server for Qwen4-35B-A3B-FP8 on Apple Silicon GPUs.**
 
 Written from scratch in C++/Objective-C++ with hand-written Metal kernels. The checkpoint is memory-mapped and handed to

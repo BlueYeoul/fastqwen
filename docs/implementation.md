@@ -1,5 +1,7 @@
 # FastQwen implementation notes
 
+**English** | [한국어](implementation.ko.md)
+
 The README covers usage; this document collects the engine's internal design, the optimization history, measurements
 and how it was validated. All numbers were measured on an M5 Pro (20-core GPU, 64 GB, ~295 GB/s memory bandwidth).
 
