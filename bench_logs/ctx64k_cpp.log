@@ -1,0 +1,39 @@
+=== C++ Metal fp8-dense=main, 64k prompt + 1024 decode
+[fq-metal] Apple M5 Pro | loaded 40 layers in 0.57s | dense bytes/token 3.68 GB | GPU-mapped weights 41.0 GB (23 of 33 shards)
+[fq] prompt: 65536 tokens
+[fq] prefill   8192/65536  222.8 tok/s (last 8192: 222.8 tok/s)
+[fq] prefill  16384/65536  234.0 tok/s (last 8192: 246.3 tok/s)
+[fq] prefill  24576/65536  242.5 tok/s (last 8192: 261.5 tok/s)
+[fq] prefill  32768/65536  244.4 tok/s (last 8192: 250.3 tok/s)
+[fq] prefill  40960/65536  256.8 tok/s (last 8192: 322.1 tok/s)
+[fq] prefill  49152/65536  272.7 tok/s (last 8192: 394.8 tok/s)
+[fq] prefill  57344/65536  273.7 tok/s (last 8192: 280.1 tok/s)
+[fq] prefill  65536/65536  274.9 tok/s (last 8192: 283.6 tok/s)
+[fq] prefill 274.9 tok/s (238.39s)
+[fq] decode 1024 tokens, 52.53 tok/s
+=== C++ Metal fp8-dense=none, 64k prompt + 1024 decode
+[fq-metal] Apple M5 Pro | loaded 40 layers in 0.07s | dense bytes/token 5.59 GB | GPU-mapped weights 41.0 GB (23 of 33 shards)
+[fq] prompt: 65536 tokens
+[fq] prefill   8192/65536  381.4 tok/s (last 8192: 381.4 tok/s)
+[fq] prefill  16384/65536  366.9 tok/s (last 8192: 353.5 tok/s)
+[fq] prefill  24576/65536  361.2 tok/s (last 8192: 350.1 tok/s)
+[fq] prefill  32768/65536  358.2 tok/s (last 8192: 349.7 tok/s)
+[fq] prefill  40960/65536  361.9 tok/s (last 8192: 377.1 tok/s)
+[fq] prefill  49152/65536  367.6 tok/s (last 8192: 399.1 tok/s)
+[fq] prefill  57344/65536  369.3 tok/s (last 8192: 379.8 tok/s)
+[fq] prefill  65536/65536  370.6 tok/s (last 8192: 380.5 tok/s)
+[fq] prefill 370.6 tok/s (176.82s)
+[fq] decode 1024 tokens, 39.93 tok/s
+=== Swift fp8-dense=main
+[fq-swift] Apple M5 Pro | loaded 40 layers in 0.50s | dense bytes/token 3.68 GB | GPU-mapped weights 41.0 GB
+[fq-swift] prompt: 65536 tokens
+[fq-swift] prefill   8192/65536  377.6 tok/s (last 8192: 377.6 tok/s)
+[fq-swift] prefill  16384/65536  383.6 tok/s (last 8192: 389.7 tok/s)
+[fq-swift] prefill  24576/65536  370.0 tok/s (last 8192: 345.4 tok/s)
+[fq-swift] prefill  32768/65536  370.4 tok/s (last 8192: 371.9 tok/s)
+[fq-swift] prefill  40960/65536  375.2 tok/s (last 8192: 395.2 tok/s)
+[fq-swift] prefill  49152/65536  380.7 tok/s (last 8192: 411.4 tok/s)
+[fq-swift] prefill  57344/65536  379.7 tok/s (last 8192: 373.3 tok/s)
+[fq-swift] prefill  65536/65536  364.6 tok/s (last 8192: 285.2 tok/s)
+[fq-swift] prefill 364.6 tok/s (179.77s)
+[fq-swift] decode 1024 tokens, 51.84 tok/s

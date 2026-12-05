@@ -1,0 +1,12 @@
+=== C++ Metal fp8-dense=main , 64k-token generation
+[fq-metal] Apple M5 Pro | loaded 40 layers in 0.60s | dense bytes/token 3.68 GB | GPU-mapped weights 41.0 GB (23 of 33 shards)
+[fq] prompt: 36 tokens
+[fq] prefill     36/36  67.1 tok/s (last 36: 67.1 tok/s)
+[fq] prefill 67.1 tok/s (0.54s)
+[fq] decode   8192 tokens (ctx 8228)  avg 43.29 tok/s, last 8192: 43.29 tok/s
+[fq] decode  16384 tokens (ctx 16420)  avg 44.23 tok/s, last 8192: 45.21 tok/s
+[fq] decode  24576 tokens (ctx 24612)  avg 46.37 tok/s, last 8192: 51.33 tok/s
+[fq] decode  32768 tokens (ctx 32804)  avg 48.31 tok/s, last 8192: 55.23 tok/s
+[fq] decode  40960 tokens (ctx 40996)  avg 49.92 tok/s, last 8192: 57.63 tok/s
+[fq] decode  49152 tokens (ctx 49188)  avg 51.00 tok/s, last 8192: 57.17 tok/s
+[fq] decode  57344 tokens (ctx 57380)  avg 51.76 tok/s, last 8192: 56.84 tok/s

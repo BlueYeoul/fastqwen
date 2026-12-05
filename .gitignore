@@ -1,0 +1,25 @@
+# build outputs
+cpp/build/
+swift/.build/
+# model weights and large generated checkpoints (scripts/download.sh, ref/make_tiny.py)
+Qwen4-35B-A3B-FP8/
+ref/bench4/
+# Python
+ref/.venv/
+__pycache__/
+# macOS (AppleDouble files appear on non-APFS volumes)
+._*
+.DS_Store
+# ref/: only our own reference / tooling scripts and the test-model configs are tracked. The files copied from the
+# model repository (modeling / tokenizer code and configs) come with the checkpoint; the test checkpoints are
+# generated (ref/make_tiny.py) and their reference logits computed (ref/qwen4_ref.py).
+ref/*
+!ref/qwen4_ref.py
+!ref/make_tiny.py
+!ref/add_mtp.py
+!ref/compare.py
+!ref/tok_ref.py
+!ref/tiny*/
+ref/tiny*/*
+!ref/tiny*/config.json
+!ref/tiny/ids120.txt

@@ -1,0 +1,2356 @@
+{
+ "args": {
+  "url": "http://127.0.0.1:8089",
+  "model": "fastqwen",
+  "cities": 10,
+  "runs": 3,
+  "seed": 11,
+  "temperature": 1.0,
+  "max_tokens": 512,
+  "max_turns": 65,
+  "timeout": 600,
+  "draft_max": null,
+  "draft_p_min": null,
+  "out": "bench_logs/toolcall_default_t1.json",
+  "quiet": true
+ },
+ "results": [
+  {
+   "seed": 11,
+   "cities": [
+    "Cairo",
+    "Lima",
+    "Madrid",
+    "Toronto",
+    "Havana",
+    "Chicago",
+    "Lagos",
+    "Paris",
+    "Bangkok",
+    "Hanoi"
+   ],
+   "hottest": "Paris",
+   "expected_calls": 30,
+   "correct_calls": 30,
+   "total_calls": 30,
+   "deviations": [],
+   "final": "The hottest city on the inspection route is **Paris** with a temperature of **93.2°F**.",
+   "final_ok": true,
+   "finish": "stop",
+   "passed": true,
+   "wall_s": 23.780499935150146,
+   "turns": [
+    {
+     "turn": 0,
+     "wall_ms": 3132.2848796844482,
+     "prompt_tokens": 493,
+     "cached_tokens": 0,
+     "prompt_ms": 2806.117209023796,
+     "gen_tokens": 26,
+     "gen_ms": 325.1222500111908,
+     "draft_n": 20,
+     "draft_acc": 16,
+     "draft_steps": 10,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 1,
+     "wall_ms": 890.7778263092041,
+     "prompt_tokens": 557,
+     "cached_tokens": 519,
+     "prompt_ms": 236.9132919702679,
+     "gen_tokens": 54,
+     "gen_ms": 653.1399580417201,
+     "draft_n": 45,
+     "draft_acc": 35,
+     "draft_steps": 21,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 2,
+     "wall_ms": 616.7728900909424,
+     "prompt_tokens": 633,
+     "cached_tokens": 613,
+     "prompt_ms": 160.28491698671132,
+     "gen_tokens": 42,
+     "gen_ms": 455.7910410221666,
+     "draft_n": 33,
+     "draft_acc": 30,
+     "draft_steps": 14,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 3,
+     "wall_ms": 610.1171970367432,
+     "prompt_tokens": 700,
+     "cached_tokens": 677,
+     "prompt_ms": 177.54016700200737,
+     "gen_tokens": 38,
+     "gen_ms": 431.8826250382699,
+     "draft_n": 29,
+     "draft_acc": 25,
+     "draft_steps": 13,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 4,
+     "wall_ms": 833.5402011871338,
+     "prompt_tokens": 775,
+     "cached_tokens": 738,
+     "prompt_ms": 242.80445801559836,
+     "gen_tokens": 54,
+     "gen_ms": 590.0502919685096,
+     "draft_n": 45,
+     "draft_acc": 40,
+     "draft_steps": 16,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 5,
+     "wall_ms": 613.0001544952393,
+     "prompt_tokens": 851,
+     "cached_tokens": 831,
+     "prompt_ms": 172.17899998649955,
+     "gen_tokens": 42,
+     "gen_ms": 440.10954099940136,
+     "draft_n": 34,
+     "draft_acc": 32,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 6,
+     "wall_ms": 590.162992477417,
+     "prompt_tokens": 918,
+     "cached_tokens": 895,
+     "prompt_ms": 180.46483403304592,
+     "gen_tokens": 37,
+     "gen_ms": 408.98095798911527,
+     "draft_n": 30,
+     "draft_acc": 27,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 7,
+     "wall_ms": 868.7679767608643,
+     "prompt_tokens": 991,
+     "cached_tokens": 957,
+     "prompt_ms": 233.90679102158174,
+     "gen_tokens": 54,
+     "gen_ms": 634.1247919481248,
+     "draft_n": 47,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 8,
+     "wall_ms": 575.7062435150146,
+     "prompt_tokens": 1067,
+     "cached_tokens": 1047,
+     "prompt_ms": 172.10170900216326,
+     "gen_tokens": 41,
+     "gen_ms": 402.86666597239673,
+     "draft_n": 33,
+     "draft_acc": 32,
+     "draft_steps": 11,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 9,
+     "wall_ms": 590.1792049407959,
+     "prompt_tokens": 1133,
+     "cached_tokens": 1110,
+     "prompt_ms": 179.43895899225026,
+     "gen_tokens": 37,
+     "gen_ms": 409.9540830357,
+     "draft_n": 30,
+     "draft_acc": 27,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 10,
+     "wall_ms": 860.994815826416,
+     "prompt_tokens": 1206,
+     "cached_tokens": 1172,
+     "prompt_ms": 235.02087499946356,
+     "gen_tokens": 54,
+     "gen_ms": 625.1873339642771,
+     "draft_n": 45,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 11,
+     "wall_ms": 574.8879909515381,
+     "prompt_tokens": 1282,
+     "cached_tokens": 1262,
+     "prompt_ms": 172.36945900367573,
+     "gen_tokens": 41,
+     "gen_ms": 401.71345800627023,
+     "draft_n": 33,
+     "draft_acc": 32,
+     "draft_steps": 11,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 12,
+     "wall_ms": 605.8008670806885,
+     "prompt_tokens": 1348,
+     "cached_tokens": 1325,
+     "prompt_ms": 181.4287499873899,
+     "gen_tokens": 38,
+     "gen_ms": 423.5756670241244,
+     "draft_n": 30,
+     "draft_acc": 26,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 13,
+     "wall_ms": 845.5469608306885,
+     "prompt_tokens": 1422,
+     "cached_tokens": 1386,
+     "prompt_ms": 243.0813749670051,
+     "gen_tokens": 53,
+     "gen_ms": 601.6625420306809,
+     "draft_n": 45,
+     "draft_acc": 39,
+     "draft_steps": 16,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 14,
+     "wall_ms": 615.8268451690674,
+     "prompt_tokens": 1497,
+     "cached_tokens": 1477,
+     "prompt_ms": 173.89266699319705,
+     "gen_tokens": 42,
+     "gen_ms": 441.07050000457093,
+     "draft_n": 34,
+     "draft_acc": 32,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 15,
+     "wall_ms": 599.8411178588867,
+     "prompt_tokens": 1564,
+     "cached_tokens": 1541,
+     "prompt_ms": 183.73458395944908,
+     "gen_tokens": 37,
+     "gen_ms": 415.2530410210602,
+     "draft_n": 30,
+     "draft_acc": 27,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 16,
+     "wall_ms": 865.6878471374512,
+     "prompt_tokens": 1637,
+     "cached_tokens": 1603,
+     "prompt_ms": 237.482542055659,
+     "gen_tokens": 54,
+     "gen_ms": 627.3516249493696,
+     "draft_n": 45,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 17,
+     "wall_ms": 578.4039497375488,
+     "prompt_tokens": 1713,
+     "cached_tokens": 1693,
+     "prompt_ms": 176.6332919942215,
+     "gen_tokens": 39,
+     "gen_ms": 400.91475000372157,
+     "draft_n": 32,
+     "draft_acc": 30,
+     "draft_steps": 11,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 18,
+     "wall_ms": 610.2612018585205,
+     "prompt_tokens": 1777,
+     "cached_tokens": 1754,
+     "prompt_ms": 184.0941670234315,
+     "gen_tokens": 38,
+     "gen_ms": 425.27958302525803,
+     "draft_n": 30,
+     "draft_acc": 26,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 19,
+     "wall_ms": 858.8120937347412,
+     "prompt_tokens": 1852,
+     "cached_tokens": 1815,
+     "prompt_ms": 248.93579102354124,
+     "gen_tokens": 54,
+     "gen_ms": 608.9803340146318,
+     "draft_n": 45,
+     "draft_acc": 40,
+     "draft_steps": 16,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 20,
+     "wall_ms": 617.0029640197754,
+     "prompt_tokens": 1928,
+     "cached_tokens": 1908,
+     "prompt_ms": 175.41854101000354,
+     "gen_tokens": 42,
+     "gen_ms": 440.619874978438,
+     "draft_n": 34,
+     "draft_acc": 32,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 21,
+     "wall_ms": 602.3461818695068,
+     "prompt_tokens": 1995,
+     "cached_tokens": 1972,
+     "prompt_ms": 185.84220902994275,
+     "gen_tokens": 37,
+     "gen_ms": 415.5567910056561,
+     "draft_n": 30,
+     "draft_acc": 27,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 22,
+     "wall_ms": 849.2698669433594,
+     "prompt_tokens": 2069,
+     "cached_tokens": 2034,
+     "prompt_ms": 244.1035420051776,
+     "gen_tokens": 52,
+     "gen_ms": 604.2470830143429,
+     "draft_n": 44,
+     "draft_acc": 38,
+     "draft_steps": 16,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 23,
+     "wall_ms": 584.8209857940674,
+     "prompt_tokens": 2143,
+     "cached_tokens": 2123,
+     "prompt_ms": 175.4000410437584,
+     "gen_tokens": 41,
+     "gen_ms": 408.4887499921024,
+     "draft_n": 33,
+     "draft_acc": 32,
+     "draft_steps": 11,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 24,
+     "wall_ms": 613.8038635253906,
+     "prompt_tokens": 2209,
+     "cached_tokens": 2186,
+     "prompt_ms": 185.77595800161362,
+     "gen_tokens": 38,
+     "gen_ms": 427.05820803530514,
+     "draft_n": 30,
+     "draft_acc": 26,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 25,
+     "wall_ms": 904.6099185943604,
+     "prompt_tokens": 2285,
+     "cached_tokens": 2247,
+     "prompt_ms": 253.6922920262441,
+     "gen_tokens": 54,
+     "gen_ms": 649.8703749966808,
+     "draft_n": 46,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 26,
+     "wall_ms": 619.229793548584,
+     "prompt_tokens": 2361,
+     "cached_tokens": 2341,
+     "prompt_ms": 175.72458303766325,
+     "gen_tokens": 42,
+     "gen_ms": 442.5033329753205,
+     "draft_n": 34,
+     "draft_acc": 32,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 27,
+     "wall_ms": 613.2941246032715,
+     "prompt_tokens": 2428,
+     "cached_tokens": 2405,
+     "prompt_ms": 185.99979195278138,
+     "gen_tokens": 39,
+     "gen_ms": 426.32358300033957,
+     "draft_n": 31,
+     "draft_acc": 27,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 28,
+     "wall_ms": 896.9762325286865,
+     "prompt_tokens": 2503,
+     "cached_tokens": 2467,
+     "prompt_ms": 248.49704204825684,
+     "gen_tokens": 54,
+     "gen_ms": 647.442499990575,
+     "draft_n": 47,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 29,
+     "wall_ms": 619.3270683288574,
+     "prompt_tokens": 2579,
+     "cached_tokens": 2559,
+     "prompt_ms": 177.42520797764882,
+     "gen_tokens": 42,
+     "gen_ms": 440.9080420155078,
+     "draft_n": 34,
+     "draft_acc": 32,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 30,
+     "wall_ms": 520.348310470581,
+     "prompt_tokens": 2647,
+     "cached_tokens": 2623,
+     "prompt_ms": 187.13662499794737,
+     "gen_tokens": 22,
+     "gen_ms": 332.16370799345896,
+     "draft_n": 17,
+     "draft_acc": 11,
+     "draft_steps": 11,
+     "n_calls": 0,
+     "finish": "stop"
+    }
+   ],
+   "calls": [
+    {
+     "turn": 0,
+     "name": "get_weather",
+     "args": "{\"city\":\"Cairo\"}",
+     "ok": true,
+     "result": {
+      "city": "Cairo",
+      "temp_c": 29.2,
+      "next_city": "Lima"
+     }
+    },
+    {
+     "turn": 1,
+     "name": "convert_temperature",
+     "args": "{\"value\":29.2,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 84.6
+     }
+    },
+    {
+     "turn": 2,
+     "name": "record_reading",
+     "args": "{\"city\":\"Cairo\",\"temp_f\":84.6}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 1
+     }
+    },
+    {
+     "turn": 3,
+     "name": "get_weather",
+     "args": "{\"city\":\"Lima\"}",
+     "ok": true,
+     "result": {
+      "city": "Lima",
+      "temp_c": 11.2,
+      "next_city": "Madrid"
+     }
+    },
+    {
+     "turn": 4,
+     "name": "convert_temperature",
+     "args": "{\"value\":11.2,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 52.2
+     }
+    },
+    {
+     "turn": 5,
+     "name": "record_reading",
+     "args": "{\"city\":\"Lima\",\"temp_f\":52.2}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 2
+     }
+    },
+    {
+     "turn": 6,
+     "name": "get_weather",
+     "args": "{\"city\":\"Madrid\"}",
+     "ok": true,
+     "result": {
+      "city": "Madrid",
+      "temp_c": 18.8,
+      "next_city": "Toronto"
+     }
+    },
+    {
+     "turn": 7,
+     "name": "convert_temperature",
+     "args": "{\"value\":18.8,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 65.8
+     }
+    },
+    {
+     "turn": 8,
+     "name": "record_reading",
+     "args": "{\"city\":\"Madrid\",\"temp_f\":65.8}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 3
+     }
+    },
+    {
+     "turn": 9,
+     "name": "get_weather",
+     "args": "{\"city\":\"Toronto\"}",
+     "ok": true,
+     "result": {
+      "city": "Toronto",
+      "temp_c": -4.8,
+      "next_city": "Havana"
+     }
+    },
+    {
+     "turn": 10,
+     "name": "convert_temperature",
+     "args": "{\"value\":-4.8,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 23.4
+     }
+    },
+    {
+     "turn": 11,
+     "name": "record_reading",
+     "args": "{\"city\":\"Toronto\",\"temp_f\":23.4}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 4
+     }
+    },
+    {
+     "turn": 12,
+     "name": "get_weather",
+     "args": "{\"city\":\"Havana\"}",
+     "ok": true,
+     "result": {
+      "city": "Havana",
+      "temp_c": 9.6,
+      "next_city": "Chicago"
+     }
+    },
+    {
+     "turn": 13,
+     "name": "convert_temperature",
+     "args": "{\"value\":9.6,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 49.3
+     }
+    },
+    {
+     "turn": 14,
+     "name": "record_reading",
+     "args": "{\"city\":\"Havana\",\"temp_f\":49.3}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 5
+     }
+    },
+    {
+     "turn": 15,
+     "name": "get_weather",
+     "args": "{\"city\":\"Chicago\"}",
+     "ok": true,
+     "result": {
+      "city": "Chicago",
+      "temp_c": -7.2,
+      "next_city": "Lagos"
+     }
+    },
+    {
+     "turn": 16,
+     "name": "convert_temperature",
+     "args": "{\"value\":-7.2,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 19.0
+     }
+    },
+    {
+     "turn": 17,
+     "name": "record_reading",
+     "args": "{\"city\":\"Chicago\",\"temp_f\":19}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 6
+     }
+    },
+    {
+     "turn": 18,
+     "name": "get_weather",
+     "args": "{\"city\":\"Lagos\"}",
+     "ok": true,
+     "result": {
+      "city": "Lagos",
+      "temp_c": 14.6,
+      "next_city": "Paris"
+     }
+    },
+    {
+     "turn": 19,
+     "name": "convert_temperature",
+     "args": "{\"value\":14.6,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 58.3
+     }
+    },
+    {
+     "turn": 20,
+     "name": "record_reading",
+     "args": "{\"city\":\"Lagos\",\"temp_f\":58.3}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 7
+     }
+    },
+    {
+     "turn": 21,
+     "name": "get_weather",
+     "args": "{\"city\":\"Paris\"}",
+     "ok": true,
+     "result": {
+      "city": "Paris",
+      "temp_c": 34.0,
+      "next_city": "Bangkok"
+     }
+    },
+    {
+     "turn": 22,
+     "name": "convert_temperature",
+     "args": "{\"value\":34,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 93.2
+     }
+    },
+    {
+     "turn": 23,
+     "name": "record_reading",
+     "args": "{\"city\":\"Paris\",\"temp_f\":93.2}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 8
+     }
+    },
+    {
+     "turn": 24,
+     "name": "get_weather",
+     "args": "{\"city\":\"Bangkok\"}",
+     "ok": true,
+     "result": {
+      "city": "Bangkok",
+      "temp_c": 19.9,
+      "next_city": "Hanoi"
+     }
+    },
+    {
+     "turn": 25,
+     "name": "convert_temperature",
+     "args": "{\"value\":19.9,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 67.8
+     }
+    },
+    {
+     "turn": 26,
+     "name": "record_reading",
+     "args": "{\"city\":\"Bangkok\",\"temp_f\":67.8}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 9
+     }
+    },
+    {
+     "turn": 27,
+     "name": "get_weather",
+     "args": "{\"city\":\"Hanoi\"}",
+     "ok": true,
+     "result": {
+      "city": "Hanoi",
+      "temp_c": 17.7,
+      "next_city": null
+     }
+    },
+    {
+     "turn": 28,
+     "name": "convert_temperature",
+     "args": "{\"value\":17.7,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 63.9
+     }
+    },
+    {
+     "turn": 29,
+     "name": "record_reading",
+     "args": "{\"city\":\"Hanoi\",\"temp_f\":63.9}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 10
+     }
+    }
+   ],
+   "summary": {
+    "turns": 31,
+    "prompt_tokens_total": 48563,
+    "cached_tokens_total": 47280,
+    "cache_hit": 0.9735807095937237,
+    "new_prompt_tokens": 1283,
+    "prompt_tok_s": 145.90420837273942,
+    "gen_tokens": 1338,
+    "gen_tok_s": 89.44930542295396,
+    "draft_accept": 0.8840182648401826,
+    "tokens_per_step": 3.200956937799043,
+    "turn_ms_mean": 767.0452440938642,
+    "turn_ms_p50": 615.8268451690674,
+    "turn_ms_max": 3132.2848796844482,
+    "final_context": 2647
+   }
+  },
+  {
+   "seed": 12,
+   "cities": [
+    "Nairobi",
+    "Jakarta",
+    "Reykjavik",
+    "Lagos",
+    "Lima",
+    "Auckland",
+    "Taipei",
+    "Delhi",
+    "Seoul",
+    "Toronto"
+   ],
+   "hottest": "Delhi",
+   "expected_calls": 30,
+   "correct_calls": 30,
+   "total_calls": 30,
+   "deviations": [],
+   "final": "The hottest city on the inspection route is Delhi with a temperature of 101.8°F.",
+   "final_ok": true,
+   "finish": "stop",
+   "passed": true,
+   "wall_s": 21.75766396522522,
+   "turns": [
+    {
+     "turn": 0,
+     "wall_ms": 2723.792791366577,
+     "prompt_tokens": 493,
+     "cached_tokens": 0,
+     "prompt_ms": 2396.7122079920955,
+     "gen_tokens": 26,
+     "gen_ms": 326.4521670062095,
+     "draft_n": 20,
+     "draft_acc": 16,
+     "draft_steps": 10,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 1,
+     "wall_ms": 879.5912265777588,
+     "prompt_tokens": 556,
+     "cached_tokens": 519,
+     "prompt_ms": 236.6892920108512,
+     "gen_tokens": 54,
+     "gen_ms": 642.2159579815343,
+     "draft_n": 44,
+     "draft_acc": 35,
+     "draft_steps": 21,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 2,
+     "wall_ms": 608.6022853851318,
+     "prompt_tokens": 632,
+     "cached_tokens": 612,
+     "prompt_ms": 161.34304198203608,
+     "gen_tokens": 42,
+     "gen_ms": 446.573042019736,
+     "draft_n": 33,
+     "draft_acc": 30,
+     "draft_steps": 14,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 3,
+     "wall_ms": 433.2699775695801,
+     "prompt_tokens": 699,
+     "cached_tokens": 676,
+     "prompt_ms": 171.19570903014392,
+     "gen_tokens": 25,
+     "gen_ms": 261.3618749892339,
+     "draft_n": 21,
+     "draft_acc": 19,
+     "draft_steps": 8,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 4,
+     "wall_ms": 817.5652027130127,
+     "prompt_tokens": 763,
+     "cached_tokens": 726,
+     "prompt_ms": 236.72645899932832,
+     "gen_tokens": 54,
+     "gen_ms": 580.1092080073431,
+     "draft_n": 46,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 5,
+     "wall_ms": 539.6890640258789,
+     "prompt_tokens": 839,
+     "cached_tokens": 819,
+     "prompt_ms": 162.30445803375915,
+     "gen_tokens": 41,
+     "gen_ms": 376.6189589514397,
+     "draft_n": 33,
+     "draft_acc": 32,
+     "draft_steps": 11,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 6,
+     "wall_ms": 447.44396209716797,
+     "prompt_tokens": 905,
+     "cached_tokens": 882,
+     "prompt_ms": 174.98387501109391,
+     "gen_tokens": 28,
+     "gen_ms": 271.7234159936197,
+     "draft_n": 22,
+     "draft_acc": 20,
+     "draft_steps": 8,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 7,
+     "wall_ms": 829.6151161193848,
+     "prompt_tokens": 973,
+     "cached_tokens": 933,
+     "prompt_ms": 246.017541969195,
+     "gen_tokens": 54,
+     "gen_ms": 582.8600830282085,
+     "draft_n": 46,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 8,
+     "wall_ms": 578.819751739502,
+     "prompt_tokens": 1049,
+     "cached_tokens": 1029,
+     "prompt_ms": 164.8426249739714,
+     "gen_tokens": 44,
+     "gen_ms": 413.25833299197257,
+     "draft_n": 35,
+     "draft_acc": 34,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 9,
+     "wall_ms": 448.8968849182129,
+     "prompt_tokens": 1118,
+     "cached_tokens": 1095,
+     "prompt_ms": 174.4543329696171,
+     "gen_tokens": 26,
+     "gen_ms": 273.65250000730157,
+     "draft_n": 21,
+     "draft_acc": 18,
+     "draft_steps": 8,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 10,
+     "wall_ms": 808.0909252166748,
+     "prompt_tokens": 1182,
+     "cached_tokens": 1144,
+     "prompt_ms": 241.2087909760885,
+     "gen_tokens": 54,
+     "gen_ms": 566.0709170042537,
+     "draft_n": 45,
+     "draft_acc": 40,
+     "draft_steps": 16,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 11,
+     "wall_ms": 589.0228748321533,
+     "prompt_tokens": 1258,
+     "cached_tokens": 1238,
+     "prompt_ms": 169.82166696107015,
+     "gen_tokens": 42,
+     "gen_ms": 418.3473330340348,
+     "draft_n": 34,
+     "draft_acc": 32,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 12,
+     "wall_ms": 453.34911346435547,
+     "prompt_tokens": 1325,
+     "cached_tokens": 1302,
+     "prompt_ms": 176.39974999474362,
+     "gen_tokens": 26,
+     "gen_ms": 276.1348329950124,
+     "draft_n": 21,
+     "draft_acc": 18,
+     "draft_steps": 8,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 13,
+     "wall_ms": 827.0058631896973,
+     "prompt_tokens": 1388,
+     "cached_tokens": 1351,
+     "prompt_ms": 241.73966696253046,
+     "gen_tokens": 54,
+     "gen_ms": 584.3697910313495,
+     "draft_n": 45,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 14,
+     "wall_ms": 585.8728885650635,
+     "prompt_tokens": 1464,
+     "cached_tokens": 1444,
+     "prompt_ms": 166.78262501955032,
+     "gen_tokens": 42,
+     "gen_ms": 418.2358339894563,
+     "draft_n": 34,
+     "draft_acc": 32,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 15,
+     "wall_ms": 458.4009647369385,
+     "prompt_tokens": 1531,
+     "cached_tokens": 1508,
+     "prompt_ms": 178.6401669960469,
+     "gen_tokens": 26,
+     "gen_ms": 278.9047909900546,
+     "draft_n": 21,
+     "draft_acc": 18,
+     "draft_steps": 8,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 16,
+     "wall_ms": 871.7331886291504,
+     "prompt_tokens": 1595,
+     "cached_tokens": 1557,
+     "prompt_ms": 248.4249579720199,
+     "gen_tokens": 55,
+     "gen_ms": 622.4315839936025,
+     "draft_n": 47,
+     "draft_acc": 40,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 17,
+     "wall_ms": 601.2020111083984,
+     "prompt_tokens": 1671,
+     "cached_tokens": 1652,
+     "prompt_ms": 168.65620901808143,
+     "gen_tokens": 41,
+     "gen_ms": 431.6397499642335,
+     "draft_n": 34,
+     "draft_acc": 31,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 18,
+     "wall_ms": 466.4292335510254,
+     "prompt_tokens": 1737,
+     "cached_tokens": 1714,
+     "prompt_ms": 181.78000004263595,
+     "gen_tokens": 26,
+     "gen_ms": 283.7706669815816,
+     "draft_n": 21,
+     "draft_acc": 18,
+     "draft_steps": 8,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 19,
+     "wall_ms": 848.1311798095703,
+     "prompt_tokens": 1801,
+     "cached_tokens": 1763,
+     "prompt_ms": 249.9008749728091,
+     "gen_tokens": 54,
+     "gen_ms": 597.3318750038743,
+     "draft_n": 45,
+     "draft_acc": 40,
+     "draft_steps": 16,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 20,
+     "wall_ms": 609.8461151123047,
+     "prompt_tokens": 1877,
+     "cached_tokens": 1857,
+     "prompt_ms": 174.58079202333465,
+     "gen_tokens": 42,
+     "gen_ms": 434.2966669937596,
+     "draft_n": 34,
+     "draft_acc": 32,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 21,
+     "wall_ms": 470.5462455749512,
+     "prompt_tokens": 1944,
+     "cached_tokens": 1921,
+     "prompt_ms": 185.21929200505838,
+     "gen_tokens": 26,
+     "gen_ms": 284.3745829886757,
+     "draft_n": 21,
+     "draft_acc": 18,
+     "draft_steps": 8,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 22,
+     "wall_ms": 893.9061164855957,
+     "prompt_tokens": 2008,
+     "cached_tokens": 1970,
+     "prompt_ms": 251.75941595807672,
+     "gen_tokens": 54,
+     "gen_ms": 641.1922500119545,
+     "draft_n": 46,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 23,
+     "wall_ms": 651.752233505249,
+     "prompt_tokens": 2085,
+     "cached_tokens": 2064,
+     "prompt_ms": 178.69104095734656,
+     "gen_tokens": 43,
+     "gen_ms": 472.09225001279265,
+     "draft_n": 36,
+     "draft_acc": 32,
+     "draft_steps": 13,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 24,
+     "wall_ms": 473.1621742248535,
+     "prompt_tokens": 2153,
+     "cached_tokens": 2130,
+     "prompt_ms": 184.86429197946563,
+     "gen_tokens": 26,
+     "gen_ms": 287.3239580076188,
+     "draft_n": 21,
+     "draft_acc": 18,
+     "draft_steps": 8,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 25,
+     "wall_ms": 844.0158367156982,
+     "prompt_tokens": 2215,
+     "cached_tokens": 2179,
+     "prompt_ms": 244.4978749845177,
+     "gen_tokens": 53,
+     "gen_ms": 598.5469170263968,
+     "draft_n": 44,
+     "draft_acc": 39,
+     "draft_steps": 16,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 26,
+     "wall_ms": 610.8179092407227,
+     "prompt_tokens": 2290,
+     "cached_tokens": 2270,
+     "prompt_ms": 173.51420898921788,
+     "gen_tokens": 42,
+     "gen_ms": 436.29283300833777,
+     "draft_n": 34,
+     "draft_acc": 32,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 27,
+     "wall_ms": 460.2339267730713,
+     "prompt_tokens": 2357,
+     "cached_tokens": 2334,
+     "prompt_ms": 183.53162496350706,
+     "gen_tokens": 25,
+     "gen_ms": 275.72841703658924,
+     "draft_n": 21,
+     "draft_acc": 19,
+     "draft_steps": 8,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 28,
+     "wall_ms": 842.3402309417725,
+     "prompt_tokens": 2416,
+     "cached_tokens": 2384,
+     "prompt_ms": 214.0853339806199,
+     "gen_tokens": 53,
+     "gen_ms": 627.2146659903228,
+     "draft_n": 45,
+     "draft_acc": 38,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 29,
+     "wall_ms": 614.0639781951904,
+     "prompt_tokens": 2491,
+     "cached_tokens": 2471,
+     "prompt_ms": 175.45045801671222,
+     "gen_tokens": 41,
+     "gen_ms": 437.5584590015933,
+     "draft_n": 35,
+     "draft_acc": 31,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 30,
+     "wall_ms": 468.19400787353516,
+     "prompt_tokens": 2558,
+     "cached_tokens": 2534,
+     "prompt_ms": 187.33270798111334,
+     "gen_tokens": 21,
+     "gen_ms": 279.8357920255512,
+     "draft_n": 17,
+     "draft_acc": 12,
+     "draft_steps": 9,
+     "n_calls": 0,
+     "finish": "stop"
+    }
+   ],
+   "calls": [
+    {
+     "turn": 0,
+     "name": "get_weather",
+     "args": "{\"city\":\"Nairobi\"}",
+     "ok": true,
+     "result": {
+      "city": "Nairobi",
+      "temp_c": 11.5,
+      "next_city": "Jakarta"
+     }
+    },
+    {
+     "turn": 1,
+     "name": "convert_temperature",
+     "args": "{\"value\":11.5,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 52.7
+     }
+    },
+    {
+     "turn": 2,
+     "name": "record_reading",
+     "args": "{\"city\":\"Nairobi\",\"temp_f\":52.7}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 1
+     }
+    },
+    {
+     "turn": 3,
+     "name": "get_weather",
+     "args": "{\"city\":\"Jakarta\"}",
+     "ok": true,
+     "result": {
+      "city": "Jakarta",
+      "temp_c": 20.4,
+      "next_city": "Reykjavik"
+     }
+    },
+    {
+     "turn": 4,
+     "name": "convert_temperature",
+     "args": "{\"value\":20.4,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 68.7
+     }
+    },
+    {
+     "turn": 5,
+     "name": "record_reading",
+     "args": "{\"city\":\"Jakarta\",\"temp_f\":68.7}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 2
+     }
+    },
+    {
+     "turn": 6,
+     "name": "get_weather",
+     "args": "{\"city\":\"Reykjavik\"}",
+     "ok": true,
+     "result": {
+      "city": "Reykjavik",
+      "temp_c": 10.3,
+      "next_city": "Lagos"
+     }
+    },
+    {
+     "turn": 7,
+     "name": "convert_temperature",
+     "args": "{\"value\":10.3,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 50.5
+     }
+    },
+    {
+     "turn": 8,
+     "name": "record_reading",
+     "args": "{\"city\":\"Reykjavik\",\"temp_f\":50.5}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 3
+     }
+    },
+    {
+     "turn": 9,
+     "name": "get_weather",
+     "args": "{\"city\":\"Lagos\"}",
+     "ok": true,
+     "result": {
+      "city": "Lagos",
+      "temp_c": 32.5,
+      "next_city": "Lima"
+     }
+    },
+    {
+     "turn": 10,
+     "name": "convert_temperature",
+     "args": "{\"value\":32.5,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 90.5
+     }
+    },
+    {
+     "turn": 11,
+     "name": "record_reading",
+     "args": "{\"city\":\"Lagos\",\"temp_f\":90.5}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 4
+     }
+    },
+    {
+     "turn": 12,
+     "name": "get_weather",
+     "args": "{\"city\":\"Lima\"}",
+     "ok": true,
+     "result": {
+      "city": "Lima",
+      "temp_c": -2.5,
+      "next_city": "Auckland"
+     }
+    },
+    {
+     "turn": 13,
+     "name": "convert_temperature",
+     "args": "{\"value\":-2.5,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 27.5
+     }
+    },
+    {
+     "turn": 14,
+     "name": "record_reading",
+     "args": "{\"city\":\"Lima\",\"temp_f\":27.5}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 5
+     }
+    },
+    {
+     "turn": 15,
+     "name": "get_weather",
+     "args": "{\"city\":\"Auckland\"}",
+     "ok": true,
+     "result": {
+      "city": "Auckland",
+      "temp_c": -14.9,
+      "next_city": "Taipei"
+     }
+    },
+    {
+     "turn": 16,
+     "name": "convert_temperature",
+     "args": "{\"value\":-14.9,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 5.2
+     }
+    },
+    {
+     "turn": 17,
+     "name": "record_reading",
+     "args": "{\"city\":\"Auckland\",\"temp_f\":5.2}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 6
+     }
+    },
+    {
+     "turn": 18,
+     "name": "get_weather",
+     "args": "{\"city\":\"Taipei\"}",
+     "ok": true,
+     "result": {
+      "city": "Taipei",
+      "temp_c": 19.3,
+      "next_city": "Delhi"
+     }
+    },
+    {
+     "turn": 19,
+     "name": "convert_temperature",
+     "args": "{\"value\":19.3,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 66.7
+     }
+    },
+    {
+     "turn": 20,
+     "name": "record_reading",
+     "args": "{\"city\":\"Taipei\",\"temp_f\":66.7}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 7
+     }
+    },
+    {
+     "turn": 21,
+     "name": "get_weather",
+     "args": "{\"city\":\"Delhi\"}",
+     "ok": true,
+     "result": {
+      "city": "Delhi",
+      "temp_c": 38.8,
+      "next_city": "Seoul"
+     }
+    },
+    {
+     "turn": 22,
+     "name": "convert_temperature",
+     "args": "{\"value\":38.8,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 101.8
+     }
+    },
+    {
+     "turn": 23,
+     "name": "record_reading",
+     "args": "{\"city\":\"Delhi\",\"temp_f\":101.8}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 8
+     }
+    },
+    {
+     "turn": 24,
+     "name": "get_weather",
+     "args": "{\"city\":\"Seoul\"}",
+     "ok": true,
+     "result": {
+      "city": "Seoul",
+      "temp_c": 5.2,
+      "next_city": "Toronto"
+     }
+    },
+    {
+     "turn": 25,
+     "name": "convert_temperature",
+     "args": "{\"value\":5.2,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 41.4
+     }
+    },
+    {
+     "turn": 26,
+     "name": "record_reading",
+     "args": "{\"city\":\"Seoul\",\"temp_f\":41.4}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 9
+     }
+    },
+    {
+     "turn": 27,
+     "name": "get_weather",
+     "args": "{\"city\":\"Toronto\"}",
+     "ok": true,
+     "result": {
+      "city": "Toronto",
+      "temp_c": 3.7,
+      "next_city": null
+     }
+    },
+    {
+     "turn": 28,
+     "name": "convert_temperature",
+     "args": "{\"value\":3.7,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 38.7
+     }
+    },
+    {
+     "turn": 29,
+     "name": "record_reading",
+     "args": "{\"city\":\"Toronto\",\"temp_f\":38.7}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 10
+     }
+    }
+   ],
+   "summary": {
+    "turns": 31,
+    "prompt_tokens_total": 47373,
+    "cached_tokens_total": 46078,
+    "cache_hit": 0.9726637536149283,
+    "new_prompt_tokens": 1295,
+    "prompt_tok_s": 155.9836666646321,
+    "gen_tokens": 1240,
+    "gen_tok_s": 92.35453616881198,
+    "draft_accept": 0.8806262230919765,
+    "tokens_per_step": 3.2291666666666665,
+    "turn_ms_mean": 701.7872025889735,
+    "turn_ms_p50": 608.6022853851318,
+    "turn_ms_max": 2723.792791366577,
+    "final_context": 2558
+   }
+  },
+  {
+   "seed": 13,
+   "cities": [
+    "Jakarta",
+    "Singapore",
+    "Reykjavik",
+    "Lima",
+    "Chicago",
+    "Hanoi",
+    "Oslo",
+    "Manila",
+    "Denver",
+    "Taipei"
+   ],
+   "hottest": "Taipei",
+   "expected_calls": 30,
+   "correct_calls": 30,
+   "total_calls": 30,
+   "deviations": [],
+   "final": "## Inspection Route Complete! 🌡️\n\n**Hottest City: Taipei at 103.8°F**\n\n### Full Route Summary:\n| City | Temp (°F) |\n|------|-----------|\n| Jakarta | 91.0 |\n| Singapore | 68.5 |\n| Reykjavik | 23.5 |\n| Lima | 12.0 |\n| Chicago | 88.7 |\n| Hanoi | 78.8 |\n| Oslo | 7.9 |\n| Manila | 17.4 |\n| Denver | 72.7 |\n| **Taipei** | **103.8** 🔥 |",
+   "final_ok": true,
+   "finish": "stop",
+   "passed": true,
+   "wall_s": 28.962785959243774,
+   "turns": [
+    {
+     "turn": 0,
+     "wall_ms": 2901.8609523773193,
+     "prompt_tokens": 493,
+     "cached_tokens": 0,
+     "prompt_ms": 2396.018582978286,
+     "gen_tokens": 39,
+     "gen_ms": 505.2209590212442,
+     "draft_n": 30,
+     "draft_acc": 24,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 1,
+     "wall_ms": 1124.133825302124,
+     "prompt_tokens": 568,
+     "cached_tokens": 534,
+     "prompt_ms": 224.2909999913536,
+     "gen_tokens": 71,
+     "gen_ms": 899.1704999934882,
+     "draft_n": 56,
+     "draft_acc": 43,
+     "draft_steps": 30,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 2,
+     "wall_ms": 793.7710285186768,
+     "prompt_tokens": 661,
+     "cached_tokens": 641,
+     "prompt_ms": 162.09474997594953,
+     "gen_tokens": 55,
+     "gen_ms": 631.0054170317017,
+     "draft_n": 45,
+     "draft_acc": 37,
+     "draft_steps": 20,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 3,
+     "wall_ms": 614.0298843383789,
+     "prompt_tokens": 741,
+     "cached_tokens": 718,
+     "prompt_ms": 171.8229579855688,
+     "gen_tokens": 37,
+     "gen_ms": 441.5040420135483,
+     "draft_n": 29,
+     "draft_acc": 24,
+     "draft_steps": 15,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 4,
+     "wall_ms": 993.0291175842285,
+     "prompt_tokens": 817,
+     "cached_tokens": 780,
+     "prompt_ms": 235.28495797654614,
+     "gen_tokens": 68,
+     "gen_ms": 757.0286249974743,
+     "draft_n": 57,
+     "draft_acc": 47,
+     "draft_steps": 23,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 5,
+     "wall_ms": 735.6762886047363,
+     "prompt_tokens": 907,
+     "cached_tokens": 887,
+     "prompt_ms": 163.87250000843778,
+     "gen_tokens": 55,
+     "gen_ms": 571.070832957048,
+     "draft_n": 46,
+     "draft_acc": 40,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 6,
+     "wall_ms": 575.1760005950928,
+     "prompt_tokens": 987,
+     "cached_tokens": 964,
+     "prompt_ms": 174.7393339755945,
+     "gen_tokens": 43,
+     "gen_ms": 399.694207997527,
+     "draft_n": 33,
+     "draft_acc": 31,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 7,
+     "wall_ms": 1018.4082984924316,
+     "prompt_tokens": 1069,
+     "cached_tokens": 1030,
+     "prompt_ms": 242.1914170263335,
+     "gen_tokens": 70,
+     "gen_ms": 775.420457997825,
+     "draft_n": 59,
+     "draft_acc": 49,
+     "draft_steps": 23,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 8,
+     "wall_ms": 801.6519546508789,
+     "prompt_tokens": 1161,
+     "cached_tokens": 1141,
+     "prompt_ms": 165.5969580169767,
+     "gen_tokens": 61,
+     "gen_ms": 635.2396669681184,
+     "draft_n": 50,
+     "draft_acc": 45,
+     "draft_steps": 18,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 9,
+     "wall_ms": 611.5961074829102,
+     "prompt_tokens": 1247,
+     "cached_tokens": 1224,
+     "prompt_ms": 179.66266599250957,
+     "gen_tokens": 42,
+     "gen_ms": 431.1180840013549,
+     "draft_n": 32,
+     "draft_acc": 29,
+     "draft_steps": 13,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 10,
+     "wall_ms": 1043.5090065002441,
+     "prompt_tokens": 1326,
+     "cached_tokens": 1289,
+     "prompt_ms": 242.4710420309566,
+     "gen_tokens": 70,
+     "gen_ms": 800.1987919560634,
+     "draft_n": 59,
+     "draft_acc": 50,
+     "draft_steps": 22,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 11,
+     "wall_ms": 770.4489231109619,
+     "prompt_tokens": 1418,
+     "cached_tokens": 1398,
+     "prompt_ms": 171.2792920297943,
+     "gen_tokens": 56,
+     "gen_ms": 598.3279579668306,
+     "draft_n": 46,
+     "draft_acc": 41,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 12,
+     "wall_ms": 586.0710144042969,
+     "prompt_tokens": 1499,
+     "cached_tokens": 1476,
+     "prompt_ms": 181.06637499295175,
+     "gen_tokens": 38,
+     "gen_ms": 404.17970798444003,
+     "draft_n": 31,
+     "draft_acc": 28,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 13,
+     "wall_ms": 988.9280796051025,
+     "prompt_tokens": 1574,
+     "cached_tokens": 1539,
+     "prompt_ms": 237.496874993667,
+     "gen_tokens": 68,
+     "gen_ms": 750.5672920378856,
+     "draft_n": 55,
+     "draft_acc": 49,
+     "draft_steps": 21,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 14,
+     "wall_ms": 747.169017791748,
+     "prompt_tokens": 1664,
+     "cached_tokens": 1644,
+     "prompt_ms": 174.36204198747873,
+     "gen_tokens": 55,
+     "gen_ms": 571.9154580147006,
+     "draft_n": 46,
+     "draft_acc": 41,
+     "draft_steps": 16,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 15,
+     "wall_ms": 604.6493053436279,
+     "prompt_tokens": 1744,
+     "cached_tokens": 1721,
+     "prompt_ms": 184.06812503235415,
+     "gen_tokens": 39,
+     "gen_ms": 419.63812499307096,
+     "draft_n": 31,
+     "draft_acc": 27,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 16,
+     "wall_ms": 1042.0260429382324,
+     "prompt_tokens": 1821,
+     "cached_tokens": 1783,
+     "prompt_ms": 250.32125000143424,
+     "gen_tokens": 69,
+     "gen_ms": 790.8107500406913,
+     "draft_n": 58,
+     "draft_acc": 50,
+     "draft_steps": 21,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 17,
+     "wall_ms": 784.412145614624,
+     "prompt_tokens": 1912,
+     "cached_tokens": 1892,
+     "prompt_ms": 174.1492499713786,
+     "gen_tokens": 57,
+     "gen_ms": 609.3719999771565,
+     "draft_n": 47,
+     "draft_acc": 42,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 18,
+     "wall_ms": 632.7211856842041,
+     "prompt_tokens": 1994,
+     "cached_tokens": 1971,
+     "prompt_ms": 185.203209053725,
+     "gen_tokens": 40,
+     "gen_ms": 446.54845795594156,
+     "draft_n": 31,
+     "draft_acc": 27,
+     "draft_steps": 13,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 19,
+     "wall_ms": 1124.8629093170166,
+     "prompt_tokens": 2072,
+     "cached_tokens": 2034,
+     "prompt_ms": 252.47970799682662,
+     "gen_tokens": 70,
+     "gen_ms": 871.4094170136377,
+     "draft_n": 62,
+     "draft_acc": 49,
+     "draft_steps": 23,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 20,
+     "wall_ms": 786.9489192962646,
+     "prompt_tokens": 2163,
+     "cached_tokens": 2144,
+     "prompt_ms": 172.0659999991767,
+     "gen_tokens": 54,
+     "gen_ms": 613.8951249886304,
+     "draft_n": 46,
+     "draft_acc": 39,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 21,
+     "wall_ms": 633.7430477142334,
+     "prompt_tokens": 2242,
+     "cached_tokens": 2219,
+     "prompt_ms": 183.47554095089436,
+     "gen_tokens": 40,
+     "gen_ms": 449.17708402499557,
+     "draft_n": 31,
+     "draft_acc": 27,
+     "draft_steps": 13,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 22,
+     "wall_ms": 1043.503761291504,
+     "prompt_tokens": 2318,
+     "cached_tokens": 2282,
+     "prompt_ms": 245.6583749735728,
+     "gen_tokens": 68,
+     "gen_ms": 796.781082986854,
+     "draft_n": 58,
+     "draft_acc": 49,
+     "draft_steps": 21,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 23,
+     "wall_ms": 787.8789901733398,
+     "prompt_tokens": 2408,
+     "cached_tokens": 2388,
+     "prompt_ms": 173.63466700771824,
+     "gen_tokens": 56,
+     "gen_ms": 613.2295000134036,
+     "draft_n": 47,
+     "draft_acc": 41,
+     "draft_steps": 17,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 24,
+     "wall_ms": 599.3268489837646,
+     "prompt_tokens": 2489,
+     "cached_tokens": 2466,
+     "prompt_ms": 185.35704194800928,
+     "gen_tokens": 38,
+     "gen_ms": 412.98666602233425,
+     "draft_n": 31,
+     "draft_acc": 28,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 25,
+     "wall_ms": 1058.9029788970947,
+     "prompt_tokens": 2564,
+     "cached_tokens": 2529,
+     "prompt_ms": 240.8296670182608,
+     "gen_tokens": 68,
+     "gen_ms": 817.0580409932882,
+     "draft_n": 58,
+     "draft_acc": 48,
+     "draft_steps": 22,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 26,
+     "wall_ms": 750.8101463317871,
+     "prompt_tokens": 2654,
+     "cached_tokens": 2634,
+     "prompt_ms": 174.26083295140415,
+     "gen_tokens": 55,
+     "gen_ms": 575.4596250480972,
+     "draft_n": 46,
+     "draft_acc": 41,
+     "draft_steps": 16,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 27,
+     "wall_ms": 610.7437610626221,
+     "prompt_tokens": 2734,
+     "cached_tokens": 2711,
+     "prompt_ms": 186.72504200367257,
+     "gen_tokens": 39,
+     "gen_ms": 422.9399579926394,
+     "draft_n": 31,
+     "draft_acc": 27,
+     "draft_steps": 12,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 28,
+     "wall_ms": 1043.7877178192139,
+     "prompt_tokens": 2809,
+     "cached_tokens": 2773,
+     "prompt_ms": 246.68891704641283,
+     "gen_tokens": 69,
+     "gen_ms": 796.0255829966627,
+     "draft_n": 58,
+     "draft_acc": 50,
+     "draft_steps": 21,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 29,
+     "wall_ms": 829.8189640045166,
+     "prompt_tokens": 2901,
+     "cached_tokens": 2880,
+     "prompt_ms": 179.87925000488758,
+     "gen_tokens": 58,
+     "gen_ms": 648.8524579908699,
+     "draft_n": 49,
+     "draft_acc": 42,
+     "draft_steps": 18,
+     "n_calls": 1,
+     "finish": "tool_calls"
+    },
+    {
+     "turn": 30,
+     "wall_ms": 2320.8677768707275,
+     "prompt_tokens": 2985,
+     "cached_tokens": 2961,
+     "prompt_ms": 186.9972079875879,
+     "gen_tokens": 158,
+     "gen_ms": 2132.725416973699,
+     "draft_n": 123,
+     "draft_acc": 92,
+     "draft_steps": 66,
+     "n_calls": 0,
+     "finish": "stop"
+    }
+   ],
+   "calls": [
+    {
+     "turn": 0,
+     "name": "get_weather",
+     "args": "{\"city\":\"Jakarta\"}",
+     "ok": true,
+     "result": {
+      "city": "Jakarta",
+      "temp_c": 32.8,
+      "next_city": "Singapore"
+     }
+    },
+    {
+     "turn": 1,
+     "name": "convert_temperature",
+     "args": "{\"value\":32.8,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 91.0
+     }
+    },
+    {
+     "turn": 2,
+     "name": "record_reading",
+     "args": "{\"city\":\"Jakarta\",\"temp_f\":91.0}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 1
+     }
+    },
+    {
+     "turn": 3,
+     "name": "get_weather",
+     "args": "{\"city\":\"Singapore\"}",
+     "ok": true,
+     "result": {
+      "city": "Singapore",
+      "temp_c": 20.3,
+      "next_city": "Reykjavik"
+     }
+    },
+    {
+     "turn": 4,
+     "name": "convert_temperature",
+     "args": "{\"value\":20.3,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 68.5
+     }
+    },
+    {
+     "turn": 5,
+     "name": "record_reading",
+     "args": "{\"city\":\"Singapore\",\"temp_f\":68.5}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 2
+     }
+    },
+    {
+     "turn": 6,
+     "name": "get_weather",
+     "args": "{\"city\":\"Reykjavik\"}",
+     "ok": true,
+     "result": {
+      "city": "Reykjavik",
+      "temp_c": -4.7,
+      "next_city": "Lima"
+     }
+    },
+    {
+     "turn": 7,
+     "name": "convert_temperature",
+     "args": "{\"value\":-4.7,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 23.5
+     }
+    },
+    {
+     "turn": 8,
+     "name": "record_reading",
+     "args": "{\"city\":\"Reykjavik\",\"temp_f\":23.5}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 3
+     }
+    },
+    {
+     "turn": 9,
+     "name": "get_weather",
+     "args": "{\"city\":\"Lima\"}",
+     "ok": true,
+     "result": {
+      "city": "Lima",
+      "temp_c": -11.1,
+      "next_city": "Chicago"
+     }
+    },
+    {
+     "turn": 10,
+     "name": "convert_temperature",
+     "args": "{\"value\":-11.1,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 12.0
+     }
+    },
+    {
+     "turn": 11,
+     "name": "record_reading",
+     "args": "{\"city\":\"Lima\",\"temp_f\":12.0}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 4
+     }
+    },
+    {
+     "turn": 12,
+     "name": "get_weather",
+     "args": "{\"city\":\"Chicago\"}",
+     "ok": true,
+     "result": {
+      "city": "Chicago",
+      "temp_c": 31.5,
+      "next_city": "Hanoi"
+     }
+    },
+    {
+     "turn": 13,
+     "name": "convert_temperature",
+     "args": "{\"value\":31.5,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 88.7
+     }
+    },
+    {
+     "turn": 14,
+     "name": "record_reading",
+     "args": "{\"city\":\"Chicago\",\"temp_f\":88.7}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 5
+     }
+    },
+    {
+     "turn": 15,
+     "name": "get_weather",
+     "args": "{\"city\":\"Hanoi\"}",
+     "ok": true,
+     "result": {
+      "city": "Hanoi",
+      "temp_c": 26.0,
+      "next_city": "Oslo"
+     }
+    },
+    {
+     "turn": 16,
+     "name": "convert_temperature",
+     "args": "{\"value\":26.0,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 78.8
+     }
+    },
+    {
+     "turn": 17,
+     "name": "record_reading",
+     "args": "{\"city\":\"Hanoi\",\"temp_f\":78.8}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 6
+     }
+    },
+    {
+     "turn": 18,
+     "name": "get_weather",
+     "args": "{\"city\":\"Oslo\"}",
+     "ok": true,
+     "result": {
+      "city": "Oslo",
+      "temp_c": -13.4,
+      "next_city": "Manila"
+     }
+    },
+    {
+     "turn": 19,
+     "name": "convert_temperature",
+     "args": "{\"value\":-13.4,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 7.9
+     }
+    },
+    {
+     "turn": 20,
+     "name": "record_reading",
+     "args": "{\"city\":\"Oslo\",\"temp_f\":7.9}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 7
+     }
+    },
+    {
+     "turn": 21,
+     "name": "get_weather",
+     "args": "{\"city\":\"Manila\"}",
+     "ok": true,
+     "result": {
+      "city": "Manila",
+      "temp_c": -8.1,
+      "next_city": "Denver"
+     }
+    },
+    {
+     "turn": 22,
+     "name": "convert_temperature",
+     "args": "{\"value\":-8.1,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 17.4
+     }
+    },
+    {
+     "turn": 23,
+     "name": "record_reading",
+     "args": "{\"city\":\"Manila\",\"temp_f\":17.4}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 8
+     }
+    },
+    {
+     "turn": 24,
+     "name": "get_weather",
+     "args": "{\"city\":\"Denver\"}",
+     "ok": true,
+     "result": {
+      "city": "Denver",
+      "temp_c": 22.6,
+      "next_city": "Taipei"
+     }
+    },
+    {
+     "turn": 25,
+     "name": "convert_temperature",
+     "args": "{\"value\":22.6,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 72.7
+     }
+    },
+    {
+     "turn": 26,
+     "name": "record_reading",
+     "args": "{\"city\":\"Denver\",\"temp_f\":72.7}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 9
+     }
+    },
+    {
+     "turn": 27,
+     "name": "get_weather",
+     "args": "{\"city\":\"Taipei\"}",
+     "ok": true,
+     "result": {
+      "city": "Taipei",
+      "temp_c": 39.9,
+      "next_city": null
+     }
+    },
+    {
+     "turn": 28,
+     "name": "convert_temperature",
+     "args": "{\"value\":39.9,\"from_unit\":\"C\",\"to_unit\":\"F\"}",
+     "ok": true,
+     "result": {
+      "value": 103.8
+     }
+    },
+    {
+     "turn": 29,
+     "name": "record_reading",
+     "args": "{\"city\":\"Taipei\",\"temp_f\":103.8}",
+     "ok": true,
+     "result": {
+      "ok": true,
+      "recorded": 10
+     }
+    }
+   ],
+   "summary": {
+    "turns": 31,
+    "prompt_tokens_total": 53942,
+    "cached_tokens_total": 52653,
+    "cache_hit": 0.9761039635163694,
+    "new_prompt_tokens": 1289,
+    "prompt_tok_s": 154.4814326454213,
+    "gen_tokens": 1806,
+    "gen_tok_s": 87.71856844645387,
+    "draft_accept": 0.8487508440243079,
+    "tokens_per_step": 3.0251256281407035,
+    "turn_ms_mean": 934.2085161516743,
+    "turn_ms_p50": 787.8789901733398,
+    "turn_ms_max": 2901.8609523773193,
+    "final_context": 2985
+   }
+  }
+ ]
+}
