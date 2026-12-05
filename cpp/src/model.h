@@ -9,6 +9,8 @@
 
 namespace fq {
 
+class ImageStore;
+
 struct Config {
   int hidden = 0, hc = 0, hc_lowrank = 0;
   int head_dim = 0, n_heads = 0, n_kv = 0, rot_dim = 0;
@@ -21,6 +23,15 @@ struct Config {
   std::vector<int> ple_layer_ids;  // one-indexed
   std::vector<bool> is_full;
   int idx_heads = 0, idx_dim = 0, idx_budget = 0, idx_ratio = 0;
+  // interleaved multimodal RoPE: rotary frequency j uses the H position if j % 3 == 1 && j < 3 * mrope_h, the W
+  // position if j % 3 == 2 && j < 3 * mrope_w, else T (0 = plain RoPE; text tokens have T == H == W)
+  int mrope_h = 0, mrope_w = 0;
+  // vision tower (0 depth = none)
+  struct Vision {
+    int depth = 0, hidden = 0, heads = 0, inter = 0, patch = 0, merge = 0, temporal = 0, out = 0, n_pos = 0;
+    float theta = 10000.f;
+  } vis;
+  int image_token = -1, vision_start = -1, vision_end = -1;
   static Config load(const std::string& dir);
 };
 
@@ -73,6 +84,7 @@ struct Options {
   int mtp_depth = 1;        // Metal: max draft tokens per verify step (1..6)
   int snapshots = 6;        // Metal: prefix-cache snapshot slots
   int lanes = 2;            // Metal: attention-cache lanes (memory is committed only where written)
+  bool vision = true;       // Metal: load the vision tower (if the checkpoint has one)
 };
 
 // Memory owned / mapped by an engine (bytes)
@@ -133,6 +145,12 @@ class Engine {
   virtual int max_context() const { return 1 << 30; }
   // residency: also estimate which mapped weight pages are in memory (sampled mincore over the shards)
   virtual MemInfo mem_info(bool residency = false) const { return {}; }
+  // Vision (Metal engine): encode one image's patches (vision.h ImagePatches layout, gh x gw patch grid) into its
+  // language-model embeddings, out = [gh*gw / merge^2][hidden]. Prompt token ids >= vocab are image tokens, resolved
+  // through the image store (their embeddings and M-RoPE positions).
+  virtual bool has_vision() const { return false; }
+  virtual bool encode_image(const float* patches, int gh, int gw, std::vector<float>& out) { return false; }
+  virtual void set_image_store(const ImageStore* s) {}
   // Hint that a later forward() will feed ids[0..T) (ids[-n_before..-1] are the tokens just before them): start
   // reading what it will need from storage in the background. Optional.
   virtual void prefetch(const int* ids, int T, int n_before) {}

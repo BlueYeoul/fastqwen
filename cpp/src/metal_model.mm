@@ -18,6 +18,7 @@
 
 #include "iopool.h"
 #include "kernels_metal_src.h"  // generated: static const char* kMetalSource
+#include "vision.h"
 
 namespace fq {
 namespace {
@@ -33,7 +34,9 @@ struct AttnArgs {
   uint32_t T, pos0, nh, nkv, hd, rot;
   float theta, eps;
   uint32_t ih, id, G, gbudget, maxsel;
+  uint32_t ms1, ms2;  // interleaved M-RoPE: frequencies of the H and W sections
 };
+struct VisArgs { uint32_t N, Np, nh, hd; float theta, scale; };
 struct ExpertPtrs { uint64_t g, gs, u, us, d, ds; };
 
 struct Lin {
@@ -71,6 +74,16 @@ struct LayW {
   AttW att;
   MoW moe;
   std::unique_ptr<PleW> ple;
+};
+struct VisBlock {
+  Lin qkv, proj, fc1, fc2;
+  id<MTLBuffer> n1w, n1b, n2w, n2b, qkvb, projb, fc1b, fc2b;
+};
+struct VisW {
+  Lin patch, m1, m2;
+  id<MTLBuffer> patchb, mnw, mnb, m1b, m2b;
+  std::vector<float> pos;  // [n_pos][hidden] learned position grid (interpolated on the CPU per image)
+  std::vector<VisBlock> blocks;
 };
 
 // Concurrent-dispatch encoder: every dispatch is preceded by a buffer barrier (serial semantics) except inside a
@@ -115,6 +128,9 @@ class MetalModel : public Engine {
     run(ids, T, logits, all_logits, true);
   }
   bool has_mtp() const override { return mtpOn_; }
+  bool has_vision() const override { return vis_ != nullptr; }
+  bool encode_image(const float* patches, int gh, int gw, std::vector<float>& out) override;
+  void set_image_store(const ImageStore* s) override { store_ = s; }
   int mtp_draft(const int* toks, int n, int* drafts = nullptr, int k = 1, float p_min = 0.f,
                 int* n_drafts = nullptr) override;
   std::vector<float> probTmp_;
@@ -172,6 +188,15 @@ class MetalModel : public Engine {
   void rmsGroup(const Enc& e, id<MTLBuffer> x, id<MTLBuffer> w, id<MTLBuffer> out, int rows, int gsize, int groups,
                 size_t xOff = 0);
   void run(const int* ids, int T, std::vector<float>& logits, bool all_logits, bool mtpFeed);
+  // token as the model sees it: image tokens carry virtual ids (>= vocab) in hist_, see ImageStore
+  int realTok(int id) const { return id >= c_.vocab ? c_.image_token : id; }
+  // (T, H, W) rope positions for cache rows [pos0, pos0+T) from hist_, plus text continuation past them
+  void fillRope(int pos0, int T);
+  void loadVision();
+  std::unique_ptr<VisW> vis_;
+  const ImageStore* store_ = nullptr;
+  id<MTLBuffer> ropeBuf_, bOvr, bOvrRows;
+  size_t ropeOff() const { return (size_t)lane_ * (opt_.max_context + 16) * 12; }
   void mtpLayer(__strong id<MTLCommandBuffer>& cb, Enc& e, id<MTLBuffer> hbuf, int hrow0, int T, id<MTLBuffer> tok,
                 size_t tokOff, int pos0);
   void applyRestore(const Enc& e);
@@ -533,6 +558,8 @@ MetalModel::MetalModel(const std::string& dir, const Options& opt) : opt_(opt) {
     if (L_[l].ple) pleConv_[l] = fb((size_t)(c.ple_conv_k - 1) * c.ngram_size * W);
     if (L_[l].ple && mtpOn_) pleConvCk_[l] = fb((size_t)ckDepth_ * (c.ple_conv_k - 1) * c.ngram_size * W);
   }
+  ropeBuf_ = lazyBuf((size_t)opt.lanes * (opt.max_context + 16) * 12);
+  if (opt.vision && c_.vis.depth > 0 && st_->has("model.visual.patch_embed.proj.weight")) loadVision();
   if (opt.dense_fp8 != DenseFP8::None) quantizeDense(opt.dense_fp8);
   gqa_ = fuse_ && !off("gqa") && (c.head_dim == 256 || c.head_dim == 128) && c.n_heads % c.n_kv == 0 && c.n_heads / c.n_kv <= 8;
   sharedSlot_ = fuse_ && !off("slot");
@@ -988,15 +1015,17 @@ void MetalModel::attention(const Enc& e, int l, int T, int pos0) {
   int G = c.idx_ratio;
   AttnArgs a{(uint32_t)T, (uint32_t)pos0, (uint32_t)c.n_heads, (uint32_t)c.n_kv, (uint32_t)c.head_dim,
              (uint32_t)c.rot_dim, c.rope_theta, c.eps, (uint32_t)c.idx_heads, (uint32_t)c.idx_dim, (uint32_t)G,
-             (uint32_t)(c.idx_budget / G), (uint32_t)maxSel_};
+             (uint32_t)(c.idx_budget / G), (uint32_t)maxSel_, (uint32_t)c.mrope_h, (uint32_t)c.mrope_w};
   e.buf(bQG, 0, 0); e.buf(bK, 0, 1); e.buf(bV, 0, 2); e.buf(bQ, 0, 3); e.buf(bGate, 0, 4);
   e.buf(kCache_[l], kvOff(), 5); e.buf(vCache_[l], kvOff(), 6); e.buf(w.qn, 0, 7); e.buf(w.kn, 0, 8); e.bytes(a, 9);
+  e.buf(ropeBuf_, ropeOff(), 10);
   e.run("attn_prep", T * (c.n_heads + c.n_kv), 256);
-  e.buf(bIQK, 0, 0); e.buf(bIQ, 0, 1); e.buf(ikCache_[l], ikOff(), 2); e.buf(w.iqn, 0, 3); e.bytes(a, 4);
+  e.buf(bIQK, 0, 0); e.buf(bIQ, 0, 1); e.buf(ikCache_[l], ikOff(), 2); e.buf(w.iqn, 0, 3); e.bytes(a, 4); e.buf(ropeBuf_, ropeOff(), 5);
   e.run("idx_prep", T * (c.idx_heads + 1), 128);
   int g0 = pos0 / G, g1 = (pos0 + T) / G;
   if (g1 > g0) {
     e.buf(ikCache_[l], ikOff(), 0); e.buf(kcCache_[l], kcOff(), 1); e.buf(w.ikn, 0, 2); e.bytes(a, 3); e.u32(g0, 4);
+    e.buf(ropeBuf_, ropeOff(), 5);
     e.run("idx_compress", g1 - g0, 128);
   }
   // score + select in sub-batches of kScoreRows queries (bounded score scratch at long context / big chunks)
@@ -1195,11 +1224,11 @@ void MetalModel::pleRows(const PleW& p, const int* tk, int pos0, int T, int64_t*
   for (int t = 0; t < T; t++) {
     int pos = pos0 + t;
     auto tok = [&](int s) -> int64_t {
-      if (s == 0) return tk[pos];
+      if (s == 0) return realTok(tk[pos]);
       if (pos - s < 0) return eos;
       for (int j = pos - s; j < pos; j++)
         if (tk[j] == eos) return eos;
-      return tk[pos - s];
+      return realTok(tk[pos - s]);
     };
     for (int ng = 2; ng <= n; ng++) {
       uint64_t mixed = (uint64_t)tok(0) * (uint64_t)p.mult[0];
@@ -1328,6 +1357,162 @@ void MetalModel::mtpLayer(__strong id<MTLCommandBuffer>& cb, Enc& e, id<MTLBuffe
   inject(e, T);
 }
 
+void MetalModel::fillRope(int pos0, int T) {
+  uint32_t* R = (uint32_t*)((char*)ropeBuf_.contents + ropeOff());
+  int cap = opt_.max_context + 16;
+  auto next = [&](int p) -> uint32_t {  // first position after row p-1
+    if (p == 0) return 0;
+    const uint32_t* q = R + (size_t)(p - 1) * 3;
+    return std::max(q[0], std::max(q[1], q[2])) + 1;
+  };
+  for (int p = pos0; p < pos0 + T; p++) {
+    int id = hist_[p], k = 0;
+    uint32_t* q = R + (size_t)p * 3;
+    const ImageEntry* im = id >= c_.vocab && store_ ? store_->lookup(id, &k) : nullptr;
+    if (im) {  // image token k: (start, start + row, start + column), start = next position at the image's first token
+      uint32_t s = k > 0 && p - k >= 0 && hist_[p - k] == im->base ? R[(size_t)(p - k) * 3] : next(p);
+      q[0] = s;
+      q[1] = s + k / im->gw;
+      q[2] = s + k % im->gw;
+    } else {
+      q[0] = q[1] = q[2] = next(p);
+    }
+  }
+  // rows past the chunk (MTP drafts, speculative verification) continue as text
+  for (int p = pos0 + T; p < std::min(pos0 + T + 16, cap); p++) {
+    uint32_t v = next(p);
+    R[(size_t)p * 3] = R[(size_t)p * 3 + 1] = R[(size_t)p * 3 + 2] = v;
+  }
+}
+
+void MetalModel::loadVision() {
+  const auto& v = c_.vis;
+  const std::string P = "model.visual.";
+  FQ_CHECK(v.hidden / v.heads == 72, "vision head_dim %d unsupported (kernel is built for 72)\n", v.hidden / v.heads);
+  FQ_CHECK(v.out == c_.hidden, "vision output %d != hidden %d\n", v.out, c_.hidden);
+  auto W = std::make_unique<VisW>();
+  {
+    auto& t = st_->get(P + "patch_embed.proj.weight");  // conv3d [hidden, 3, temporal, patch, patch] = linear
+    FQ_CHECK(t.dtype == DType::BF16 && t.file_offset % 8 == 0, "patch_embed weight: unsupported layout\n");
+    W->patch.rows = (int)t.shape[0];
+    W->patch.cols = (int)(t.numel() / t.shape[0]);
+    W->patch.w = fileBuf(t.file);
+    W->patch.wOff = t.file_offset;
+    FQ_CHECK(W->patch.cols == 3 * v.temporal * v.patch * v.patch, "patch_embed shape mismatch\n");
+  }
+  W->patchb = vec(P + "patch_embed.proj.bias");
+  W->pos = floats(P + "pos_embed.weight");
+  W->blocks.resize(v.depth);
+  for (int i = 0; i < v.depth; i++) {
+    std::string b = P + "blocks." + std::to_string(i) + ".";
+    VisBlock& B = W->blocks[i];
+    B.qkv = lin(b + "attn.qkv"); B.proj = lin(b + "attn.proj");
+    B.fc1 = lin(b + "mlp.linear_fc1"); B.fc2 = lin(b + "mlp.linear_fc2");
+    B.n1w = vec(b + "norm1.weight"); B.n1b = vec(b + "norm1.bias");
+    B.n2w = vec(b + "norm2.weight"); B.n2b = vec(b + "norm2.bias");
+    B.qkvb = vec(b + "attn.qkv.bias"); B.projb = vec(b + "attn.proj.bias");
+    B.fc1b = vec(b + "mlp.linear_fc1.bias"); B.fc2b = vec(b + "mlp.linear_fc2.bias");
+  }
+  W->mnw = vec(P + "merger.norm.weight"); W->mnb = vec(P + "merger.norm.bias");
+  W->m1 = lin(P + "merger.linear_fc1"); W->m2 = lin(P + "merger.linear_fc2");
+  W->m1b = vec(P + "merger.linear_fc1.bias"); W->m2b = vec(P + "merger.linear_fc2.bias");
+  vis_ = std::move(W);
+  bOvr = lazyBuf((size_t)opt_.max_chunk * c_.hidden * 4);
+  bOvrRows = fb(opt_.max_chunk);
+}
+
+bool MetalModel::encode_image(const float* px, int gh, int gw, std::vector<float>& out) {
+  if (!vis_) return false;
+  const auto& v = c_.vis;
+  const VisW& W = *vis_;
+  int m = v.merge, N = gh * gw, Np = (N + 31) / 32 * 32, D = v.hidden, F = v.inter, M = N / (m * m), O = v.out;
+  int hd = D / v.heads, K = W.patch.cols, side = (int)std::lround(std::sqrt((double)v.n_pos));
+  FQ_CHECK(gh % m == 0 && gw % m == 0 && N > 0, "bad image grid %dx%d\n", gh, gw);
+  @autoreleasepool {
+    auto buf = [&](size_t nfloats) {
+      return [dev_ newBufferWithLength:std::max<size_t>(nfloats * 4, 16) options:MTLResourceStorageModeShared];
+    };
+    id<MTLBuffer> bIn = buf((size_t)N * K), bX = buf((size_t)Np * D), bXn = buf((size_t)Np * D),
+                  bQKV = buf((size_t)Np * 3 * D), bQv = buf((size_t)Np * D), bKv = buf((size_t)Np * D),
+                  bVv = buf((size_t)Np * D), bO = buf((size_t)Np * D), bF = buf((size_t)Np * F),
+                  bPos = buf((size_t)N * D), bRp = buf((size_t)Np * 2), bOut = buf((size_t)M * O);
+    memcpy(bIn.contents, px, (size_t)N * K * 4);
+    // learned position grid, bilinear (align_corners) to gh x gw, and the patch (row, column) for the 2D rope; both
+    // in merge-block order like the patches
+    auto linspace = [](int n, int side) {
+      std::vector<float> r(n);
+      for (int i = 0; i < n; i++) r[i] = n == 1 ? 0.f : (float)i * (side - 1) / (n - 1);
+      return r;
+    };
+    std::vector<float> hy = linspace(gh, side), wx = linspace(gw, side);
+    float* pos = (float*)bPos.contents;
+    uint32_t* rp = (uint32_t*)bRp.contents;
+    const float* pe = W.pos.data();
+    int k = 0;
+    for (int br = 0; br < gh / m; br++)
+      for (int bc = 0; bc < gw / m; bc++)
+        for (int r = 0; r < m; r++)
+          for (int cc = 0; cc < m; cc++, k++) {
+            int y = br * m + r, x = bc * m + cc;
+            rp[2 * k] = y;
+            rp[2 * k + 1] = x;
+            int y0 = (int)hy[y], x0 = (int)wx[x], y1 = std::min(y0 + 1, side - 1), x1 = std::min(x0 + 1, side - 1);
+            float dy = hy[y] - y0, dx = wx[x] - x0;
+            float w00 = (1 - dy) * (1 - dx), w01 = (1 - dy) * dx, w10 = dy * (1 - dx), w11 = dy * dx;
+            const float *a = pe + (size_t)(y0 * side + x0) * D, *b = pe + (size_t)(y0 * side + x1) * D,
+                        *c = pe + (size_t)(y1 * side + x0) * D, *d = pe + (size_t)(y1 * side + x1) * D;
+            float* o = pos + (size_t)k * D;
+            for (int j = 0; j < D; j++) o[j] = w00 * a[j] + w01 * b[j] + w10 * c[j] + w11 * d[j];
+          }
+    id<MTLCommandBuffer> cb;
+    Enc e = begin(cb);
+    auto ln = [&](id<MTLBuffer> x, id<MTLBuffer> w, id<MTLBuffer> b, id<MTLBuffer> y, int rows) {
+      e.buf(x, 0, 0); e.buf(w, 0, 1); e.buf(b, 0, 2); e.buf(y, 0, 3); e.u32(D, 4); e.f32(1e-6f, 5);
+      e.run("vis_layernorm", rows, 256);
+    };
+    auto biasAct = [&](id<MTLBuffer> y, id<MTLBuffer> b, int cols, long n, int act) {
+      e.buf(y, 0, 0); e.buf(b, 0, 1); e.u32(cols, 2); e.u32(n, 3); e.u32(act, 4);
+      e.elems("vis_bias_act", n);
+    };
+    auto biasRes = [&](id<MTLBuffer> x, id<MTLBuffer> y, id<MTLBuffer> b) {
+      e.buf(x, 0, 0); e.buf(y, 0, 1); e.buf(b, 0, 2); e.u32(D, 3); e.u32((long)N * D, 4);
+      e.elems("vis_bias_residual", (long)N * D);
+    };
+    linear(e, W.patch, bIn, 0, bX, 0, N);
+    biasRes(bX, bPos, W.patchb);
+    VisArgs a{(uint32_t)N, (uint32_t)Np, (uint32_t)v.heads, (uint32_t)hd, v.theta, 1.0f / std::sqrt((float)hd)};
+    for (const VisBlock& B : W.blocks) {
+      ln(bX, B.n1w, B.n1b, bXn, N);
+      linear(e, B.qkv, bXn, 0, bQKV, 0, N);
+      e.buf(bQKV, 0, 0); e.buf(B.qkvb, 0, 1); e.buf(bRp, 0, 2); e.buf(bQv, 0, 3); e.buf(bKv, 0, 4); e.buf(bVv, 0, 5);
+      e.bytes(a, 6);
+      e.elems("vis_qkv_rope", (long)Np * v.heads * (hd / 2));
+      e.buf(bQv, 0, 0); e.buf(bKv, 0, 1); e.buf(bVv, 0, 2); e.buf(bO, 0, 3); e.bytes(a, 4);
+      e.run2("vis_attn", Np / 32, v.heads, 128);
+      linear(e, B.proj, bO, 0, bXn, 0, N);
+      biasRes(bX, bXn, B.projb);
+      ln(bX, B.n2w, B.n2b, bXn, N);
+      linear(e, B.fc1, bXn, 0, bF, 0, N);
+      biasAct(bF, B.fc1b, F, (long)N * F, 1);
+      linear(e, B.fc2, bF, 0, bXn, 0, N);
+      biasRes(bX, bXn, B.fc2b);
+    }
+    // merger: LayerNorm per patch, then each 2x2 block (4 consecutive rows) as one 4*hidden vector
+    ln(bX, W.mnw, W.mnb, bXn, N);
+    linear(e, W.m1, bXn, 0, bF, 0, M);
+    biasAct(bF, W.m1b, W.m1.rows, (long)M * W.m1.rows, 2);
+    linear(e, W.m2, bF, 0, bOut, 0, M);
+    biasAct(bOut, W.m2b, O, (long)M * O, 0);
+    [e.e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    FQ_CHECK(!cb.error, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
+    const float* r = (const float*)bOut.contents;
+    out.assign(r, r + (size_t)M * O);
+  }
+  return true;
+}
+
 void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all_logits, bool mtpFeed) {
   const Config& c = c_;
   FQ_CHECK(T > 0 && T <= opt_.max_chunk, "chunk too large (%d > %d)\n", T, opt_.max_chunk);
@@ -1338,7 +1523,8 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
     long W = (long)c.hc * c.hidden;
     hist_.insert(hist_.end(), ids, ids + T);
     auto tk = (uint32_t*)bTok.contents;
-    for (int i = 0; i < T; i++) tk[i] = ids[i];
+    for (int i = 0; i < T; i++) tk[i] = realTok(ids[i]);
+    fillRope(pos0, T);
     id<MTLCommandBuffer> cb;
     Enc e = begin(cb);
     applyRestore(e);
@@ -1348,7 +1534,7 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
       int k = pos0 - 1 - mtpPos_;
       if (k > 0 && k <= kFusedT) {
         auto mt = (uint32_t*)bMtpTok.contents;
-        for (int i = 0; i < k; i++) mt[i] = hist_[mtpPos_ + 1 + i];
+        for (int i = 0; i < k; i++) mt[i] = realTok(hist_[mtpPos_ + 1 + i]);
         mtpLayer(cb, e, bHmIn, mtpRow_, k, bMtpTok, 0, mtpPos_);
       }
     }
@@ -1360,6 +1546,22 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
     e.buf(embedBuf_, embedOff_, 0); e.buf(bTok, 0, 1); e.buf(bH, 0, 2); e.u32(c.hidden, 3); e.u32(c.hc, 4);
     e.u32(n, 5);
     e.elems("embed", n);
+    {  // image tokens: embeddings from the vision tower instead of the token table
+      int nOv = 0;
+      for (int i = 0; i < T; i++) {
+        if (ids[i] < c.vocab) continue;
+        int k = 0;
+        const ImageEntry* im = store_ ? store_->lookup(ids[i], &k) : nullptr;
+        FQ_CHECK(im && bOvr, "token id %d: no such image\n", ids[i]);
+        memcpy((float*)bOvr.contents + (size_t)nOv * c.hidden, im->feat.data() + (size_t)k * c.hidden, c.hidden * 4);
+        ((uint32_t*)bOvrRows.contents)[nOv++] = i;
+      }
+      if (nOv) {
+        e.buf(bH, 0, 0); e.buf(bOvr, 0, 1); e.buf(bOvrRows, 0, 2); e.u32(c.hidden, 3); e.u32(c.hc, 4);
+        e.u32((long)nOv * W, 5);
+        e.elems("embed_override", (long)nOv * W);
+      }
+    }
     for (int l = 0; l < c.n_layers; l++) {
       const LayW& L = L_[l];
       bool P = prof_ && (profPre_ ? T > kFusedT : T == 1);
@@ -1439,7 +1641,7 @@ int MetalModel::mtp_draft(const int* toks, int n, int* drafts, int k, float p_mi
       Enc e = begin(cb);
       int rows = j == 0 ? n : 1;
       if (j == 0) {
-        for (int i = 0; i < n; i++) tk[i] = toks[i];
+        for (int i = 0; i < n; i++) tk[i] = realTok(toks[i]);
         mtpLayer(cb, e, bHmIn, mtpRow_, n, bMtpTok, 0, mtpPos_);
       } else {
         tk[0] = drafts[j - 1];

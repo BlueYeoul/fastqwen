@@ -88,6 +88,31 @@ temp 1.0 × 3 seeds (기본 설정): 90/90 PASS, 평균 24.8 s (깊이 1 때 27.
 
 이후 프리필 최적화(텐서 연산 GEMM 등)와 프롬프트 캐시 개선 뒤 기본 설정 temp 0: 30/30 PASS, 18.9–20.7 s, 프리픽스 캐시 적중 97%.
 
+## 이미지 (비전)
+
+- **전처리** (`vision.mm`, Qwen2-VL 이미지 프로세서와 같은 규칙): ImageIO로 디코딩하고 EXIF 회전을 적용한 뒤, 가로세로가
+  32(패치 16 × merge 2)의 배수이고 [64, `--image-max-tokens`] × 32² 픽셀 안에 들도록 CoreGraphics로 리사이즈(고품질
+  보간, 흰 배경)하고 [-1, 1]로 바꿔 16×16 패치로 자른다. 패치마다 시간 슬롯 2개로 복제(3·2·16·16 = 1536값)하고 2×2
+  merge 블록 순서로 놓는다.
+- **비전 타워** (`MetalModel::encode_image`, BF16 가중치 0.9 GB, 이미 GPU 매핑된 샤드에 있음): 3D conv 패치 임베딩은
+  1536 → 1152 GEMM, 학습된 48×48 위치 격자는 CPU에서 bilinear 보간(align corners). 이어서 pre-LN 블록 27개(16헤드
+  어텐션 + 2D 로터리 임베딩: 주파수 0..17은 패치 행, 18..35는 열 / gelu-tanh MLP)와 merger(LayerNorm, 2×2 블록을
+  4608 벡터 하나로, GEMM, GELU, GEMM → 2048). GEMM은 언어 모델 것을 쓰고, 어텐션(`vis_attn`: 이미지 안 양방향, head
+  dim 72, simdgroup 8×8 행렬곱 + online softmax)과 bias / LayerNorm / rope 커널을 새로 넣었다. 1024토큰 이미지(패치
+  4096개) 인코딩 약 0.3 s.
+- **프롬프트 안의 이미지 토큰**: 이미지 파트는 `<|vision_start|><|image_pad|><|vision_end|>`로 렌더링되고 pad는 merge된
+  패치당 토큰 하나로 늘어난다. 이 토큰들은 vocab 크기 이상의 *가상 id* `[base, base + n)`를 갖고, base는 이미지 내용
+  해시에서 정한다(`ImageStore`). 그래서 프리픽스 캐시가 이미지를 텍스트처럼 비교한다: 같은 이미지는 일치하고 다른
+  이미지는 일치하지 않는다. 엔진은 n-gram 임베딩(PLE)과 MTP 헤드에는 가상 id를 `<|image_pad|>`로 되돌리고, 토큰
+  임베딩은 비전 특징으로 바꾼다(`embed_override`). 프롬프트 룩업 draft는 이 토큰을 제안하지 않는다.
+- **Interleaved M-RoPE**: 캐시 위치마다 (T, H, W) rope 위치를 둔다(`ropeBuf_`, 위치·레인당 uint32 3개). 텍스트는
+  (p, p, p), 텍스트 위치 s 자리에서 시작하는 너비 w 격자의 k번째 이미지 토큰은 (s, s + k / w, s + k % w), 그 뒤
+  텍스트는 max + 1부터 이어진다. 로터리 주파수 32개 중 j % 3 == 1 (j < 33)은 H, j % 3 == 2 (j < 30)는 W, 나머지는 T
+  (`mrope_section` [11, 11, 10]). 어텐션, QSA 인덱서와 압축 키(그룹 첫 토큰의 위치), MTP 층이 모두 같은 버퍼를 읽는다.
+  텍스트만 있으면 1D RoPE와 결과가 같다.
+- **저장소**: 인코딩은 내용 해시로 512 MB까지 보관(LRU, 현재 요청의 이미지는 내보내지 않음)하므로 이미지를 다시 보내는
+  대화는 비전 타워와 이미지 토큰 프리필을 모두 건너뛴다.
+
 ## 개발용 실행
 
 ```bash
@@ -231,6 +256,9 @@ MoE (top-8 + shared expert, FP8 E4M3 128×128 블록 스케일), QSA 인덱서(t
   융합 경로 끔(`FQ_NOFUSE`) 시 max rel 5.9e-5, 융합 경로는 한 위치의 라우팅 근소 동점이 뒤집혀 이후 위치 차이(argmax 98.9%) — 수치 잡음 수준.
 - `ref/compare.py ref.npy engine.bin`: 120 토큰에서 두 엔진 모두 디코드/청크 프리필/FP8-dense 전부 max rel ≈ 2e-4, argmax 100% 일치.
 - 토크나이저: tiktoken과 3개 파일(3 493 토큰 포함) 완전 일치.
+- 비전 타워: `ref/vision_ref.py`(`Qwen4MoeVisionModel`의 NumPy 이식, float64)와 실제 가중치의 Metal 인코더 비교:
+  상대 오차 1.0e-3 / 1.5e-3 (112, 418토큰), 토큰별 코사인 최소 0.99992. 전체 경로에서 이미지 속 글자를 정확히 읽고
+  (영수증 OCR) 좌우와 색도 맞힌다(`tests/server_test.py --vision`).
 
 ## 벤치마크 (ref/bench4: 실제 차원, 4층)
 

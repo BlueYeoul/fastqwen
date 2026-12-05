@@ -19,6 +19,7 @@ ref/*
 !ref/add_mtp.py
 !ref/compare.py
 !ref/tok_ref.py
+!ref/vision_ref.py
 !ref/tiny*/
 ref/tiny*/*
 !ref/tiny*/config.json

@@ -14,6 +14,7 @@ C++/Objective-C++와 Metal 커널로 처음부터 작성했다. 체크포인트�
 | 컨텍스트 | 기본 64k 토큰 (QSA 희소 어텐션 + DeltaNet이라 길어져도 생성 속도 거의 일정) |
 | 툴 호출 에이전트 루프 | 30회 연속 호출 30/30 정답, 약 19–21 s (프리픽스 캐시 적중 97%) |
 | 프롬프트 캐시 | 마지막 메시지 수정·재생성·분기 전환·중간에 끼어든 다른 요청 뒤에도 대화 캐시 재사용 |
+| 이미지 | GPU 비전 타워: 1024토큰 이미지(기본 상한) 인코딩 약 0.3 s, 다시 보낸 이미지는 프롬프트 캐시 적중 |
 | 메모리 | 프로세스 4.4 GB + mmap 가중치(GPU 38 GB, n-gram 테이블 17.9 GB는 SSD에서 필요한 부분만 읽음) |
 
 ## 요구 사항
@@ -79,7 +80,10 @@ fastqwen run -m Qwen4-35B-A3B-FP8 --draft mtp
 | `--api-key KEY` | `$FASTQWEN_API_KEY` | `Authorization: Bearer KEY` 요구 (`/health` 제외) |
 | `--alias NAME` | 디렉토리 이름 | API에 보이는 모델 id |
 | `--no-warmup` | | 시작 시 워밍업 패스 생략 |
-| `run` 전용: `-p TEXT`, `-f FILE`, `-s TEXT`, `--hide-reasoning` | | 한 번 실행할 프롬프트, 파일 프롬프트, 시스템 프롬프트, 추론 숨김 |
+| `--image-max-tokens N` | 1024 | 이미지당 최대 토큰 (64..16384, 토큰당 32×32 픽셀). 더 큰 이미지는 축소 |
+| `--no-image-urls` | | 이미지를 `data:` URL로만 받음 (서버가 http(s) URL을 내려받지 않음) |
+| `--no-vision` | | 비전 타워를 로드하지 않음 |
+| `run` 전용: `-p TEXT`, `-f FILE`, `-s TEXT`, `-i FILE`, `--hide-reasoning` | | 한 번 실행할 프롬프트, 파일 프롬프트, 시스템 프롬프트, 첫 메시지에 이미지 첨부(반복 가능), 추론 숨김 |
 
 ## API
 
@@ -93,7 +97,29 @@ fastqwen run -m Qwen4-35B-A3B-FP8 --draft mtp
 - `POST /v1/completions`: `prompt` 문자열(특수 토큰 인식) 또는 토큰 id 배열. chat template을 적용하지 않는다.
 - `GET /v1/models`, `GET /health` (로딩 중 503, 대기 요청 수), `GET /props`, `POST /tokenize`, `POST /detokenize`.
 - `GET /memory` (메모리 상세, 바이트 단위 JSON), `GET /metrics` (Prometheus: 요청·토큰·캐시 카운터와 메모리 게이지).
-- 텍스트 전용(이미지/오디오 파트는 400), `n = 1`만 지원.
+- 이미지는 아래 참고. 비디오/오디오 파트는 400, `n = 1`만 지원.
+
+## 이미지
+
+이미지 파트는 메시지 안 어디에나, 여러 개 넣을 수 있다:
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":[
+  {"type":"image_url","image_url":{"url":"data:image/png;base64,'"$(base64 -i photo.png)"'"}},
+  {"type":"text","text":"What is in this picture?"}]}]}'
+```
+
+```bash
+fastqwen run -m Qwen4-35B-A3B-FP8 -i photo.jpg -p "이 이미지의 글자를 옮겨 적어줘."
+```
+
+- 입력: `data:` URL(base64), `http(s)://` URL(`--no-image-urls`가 아니면), `run -i`의 로컬 경로.
+  `{"type":"image","image":URL}`과 Anthropic 형식 `{"type":"image","source":{"type":"base64",...}}`도 받는다.
+- 형식: macOS ImageIO가 읽는 것 전부(PNG, JPEG, HEIC, GIF, WebP, TIFF, BMP). EXIF 회전을 적용한다.
+- 가로세로를 32의 배수로 맞춰(비율 유지, 64 ~ `--image-max-tokens` 토큰) 32×32 픽셀당 토큰 하나가 된다.
+  800×500 이미지는 400토큰.
+- 인코딩한 이미지는 내용 기준으로 보관(최대 512 MB)하므로 이미지를 다시 보내는 대화는 인코딩과 프롬프트 캐시를 모두
+  재사용한다. 같은 자리에 다른 이미지가 오면 캐시된 것으로 혼동하지 않는다.
 
 ## 프롬프트 캐시
 
@@ -153,7 +179,8 @@ M5 Pro, `--draft mtp` 기본 설정.
 | 스크립트 | 내용 |
 |---|---|
 | `tests/tiny_check.sh` | 작은 랜덤 체크포인트(`ref/tiny*`)에서 엔진 로짓을 NumPy 레퍼런스와 비교 (디코드·청크 프리필, 10케이스) |
-| `tests/server_test.py --url URL [--needle]` | 실행 중인 서버에 대해 프롬프트 캐시 6가지 상황, 동시 요청, 연결 끊김, 잘못된 입력, 44k 토큰 needle-in-a-haystack |
+| `tests/server_test.py --url URL [--needle] [--vision]` | 실행 중인 서버에 대해 프롬프트 캐시 6가지 상황, 동시 요청, 연결 끊김, 잘못된 입력, 44k 토큰 needle-in-a-haystack, 이미지 입력(색과 위치, 다시 보낸 이미지의 캐시 적중, 메시지당 이미지 2개) |
+| `ref/vision_ref.py DIR PREFIX` | Metal 엔진의 비전 타워 출력(`fastqwen-cpp --vision-dump IMAGE PREFIX`)을 레퍼런스의 NumPy 이식과 비교 |
 | `bench/toolcall_bench.py --url URL` | thinking off, 30회 연속 툴 호출 에이전트 루프의 정확도와 턴 지연 |
 
 ```bash
@@ -161,7 +188,7 @@ tests/tiny_check.sh
 ```
 
 ```bash
-python3 tests/server_test.py --url http://127.0.0.1:8080 --needle
+python3 tests/server_test.py --url http://127.0.0.1:8080 --needle --vision
 ```
 
 ```bash
@@ -197,6 +224,7 @@ cpp/src/
   metal_model.mm    Metal 엔진 (가중치 매핑, forward, 스냅샷, 캐시 레인)
   model.cpp         CPU 엔진 (검증용 기준)
   chat.cpp          chat template, 툴 호출 파싱
+  vision.mm         이미지 디코딩 / 리사이즈 → 패치, 이미지 가져오기, 인코딩된 이미지 저장소
   http.cpp json.h   최소 HTTP 서버 / JSON
   tokenizer.cpp     tiktoken 호환 BPE
   iopool.h          n-gram 테이블 병렬 읽기
@@ -205,14 +233,14 @@ metal/kernels.metal 모든 GPU 커널 (C++ / Swift 공유)
 swift/              Swift + Metal 엔진
 tests/              회귀 테스트
 bench/              툴 호출 벤치
-ref/                NumPy 레퍼런스(qwen4_ref.py), 검증용 체크포인트 생성기와 설정
+ref/                NumPy 레퍼런스(qwen4_ref.py, vision_ref.py), 검증용 체크포인트 생성기와 설정
 scripts/            모델 다운로드, 셰이더 생성, 정렬 어긋난 체크포인트 생성
 docs/               구현 노트 (영어 / 한국어)
 ```
 
 ## 제한 사항
 
-- 모델 하나(Qwen4-35B-A3B-FP8) 전용, macOS / Apple Silicon 전용, 텍스트 전용.
+- 모델 하나(Qwen4-35B-A3B-FP8) 전용, macOS / Apple Silicon 전용. 텍스트와 이미지만(비디오·오디오 없음). Swift 엔진은 텍스트 전용.
 - 단일 시퀀스 엔진이라 요청은 한 번에 하나씩 처리한다 (나머지는 대기). 배치 처리는 없다.
 - 프롬프트 캐시는 스냅샷 위치 단위로만 되돌아갈 수 있다. 프롬프트 중간(마지막 메시지 이전)이 바뀌면 그 앞의 가장 가까운 스냅샷부터 다시 계산한다.
 - 저비트 양자화는 지원하지 않는다 (FP8 전용).

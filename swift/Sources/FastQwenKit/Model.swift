@@ -12,6 +12,7 @@ struct AttnArgs {
   var T, pos0, nh, nkv, hd, rot: UInt32
   var theta, eps: Float
   var ih, id, G, gbudget, maxsel: UInt32
+  var ms1: UInt32 = 0, ms2: UInt32 = 0  // M-RoPE sections (text only here: all three positions are equal)
 }
 struct ExpertPtrs { var g, gs, u, us, d, ds: UInt64 }
 
@@ -133,6 +134,7 @@ public final class Model {
   // state
   var linConv: [MTLBuffer?] = [], linS: [MTLBuffer?] = []
   var kCache: [MTLBuffer?] = [], vCache: [MTLBuffer?] = [], ikCache: [MTLBuffer?] = [], kcCache: [MTLBuffer?] = []
+  var ropePos: MTLBuffer? = nil
   var pleConv: [MTLBuffer?] = []
   public private(set) var history: [Int] = []
   public var profile = ProcessInfo.processInfo.environment["FQ_PROFILE"] != nil
@@ -282,6 +284,13 @@ public final class Model {
         kCache.append(nil); vCache.append(nil); ikCache.append(nil); kcCache.append(nil)
       } else {
         linConv.append(nil); linS.append(nil); linConvCk.append(nil); linSck.append(nil)
+        if ropePos == nil {  // (p, p, p) rope positions per cache row (the shader takes M-RoPE positions)
+          let n = options.maxContext + 16
+          let rp = g.buffer(n * 12)
+          let q = rp.contents().bindMemory(to: UInt32.self, capacity: n * 3)
+          for i in 0..<(n * 3) { q[i] = UInt32(i / 3) }
+          ropePos = rp
+        }
         kCache.append(g.buffer(options.maxContext * c.nKV * c.headDim * 2))
         vCache.append(g.buffer(options.maxContext * c.nKV * c.headDim * 2))
         ikCache.append(fb(options.maxContext * c.idxDim)); kcCache.append(fb(maxGroups * c.idxDim))
@@ -482,12 +491,13 @@ public final class Model {
                         G: UInt32(G), gbudget: UInt32(c.idxBudget / G), maxsel: UInt32(maxSel))
     e.buf(bQG, 0, 0); e.buf(bK, 0, 1); e.buf(bV, 0, 2); e.buf(bQ, 0, 3); e.buf(bGate, 0, 4)
     e.buf(kCache[l]!, 0, 5); e.buf(vCache[l]!, 0, 6); e.buf(w.qn, 0, 7); e.buf(w.kn, 0, 8); e.bytes(args, 9)
+    e.buf(ropePos!, 0, 10)
     e.run("attn_prep", groups: T * (c.nHeads + c.nKV), threads: 256)
-    e.buf(bIQK, 0, 0); e.buf(bIQ, 0, 1); e.buf(ikCache[l]!, 0, 2); e.buf(w.iqn, 0, 3); e.bytes(args, 4)
+    e.buf(bIQK, 0, 0); e.buf(bIQ, 0, 1); e.buf(ikCache[l]!, 0, 2); e.buf(w.iqn, 0, 3); e.bytes(args, 4); e.buf(ropePos!, 0, 5)
     e.run("idx_prep", groups: T * (c.idxHeads + 1), threads: 128)
     let g0 = pos0 / G, g1 = (pos0 + T) / G
     if g1 > g0 {
-      e.buf(ikCache[l]!, 0, 0); e.buf(kcCache[l]!, 0, 1); e.buf(w.ikn, 0, 2); e.bytes(args, 3); e.u32(g0, 4)
+      e.buf(ikCache[l]!, 0, 0); e.buf(kcCache[l]!, 0, 1); e.buf(w.ikn, 0, 2); e.bytes(args, 3); e.u32(g0, 4); e.buf(ropePos!, 0, 5)
       e.run("idx_compress", groups: g1 - g0, threads: 128)
     }
     // score + select in sub-batches of scoreRows queries (bounded score scratch at long context / big chunks)

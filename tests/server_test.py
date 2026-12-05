@@ -8,20 +8,25 @@
    short unrelated request (a chat UI's title generation) between two turns of a long conversation (cache lanes)
 2. robustness: concurrent requests, client disconnect mid-stream, over-long prompt, malformed input
 3. --needle: three facts hidden at 10 / 50 / 90 % depth of a ~44k-token prompt (slow: ~45 s of prefill)
+4. --vision: image inputs (generated PNGs): left/right shapes and colors, the prefix cache across a re-sent image and a
+   changed one, two images in one message, invalid image data
 
 Exit status 1 if any check fails. The haystack is this repository's own source code.
 """
 import argparse
+import base64
 import glob
 import json
 import os
 import socket
+import struct
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 failed = []
@@ -135,6 +140,54 @@ def test_robustness(c):
         check("healthy afterwards", r.status == 200)
 
 
+def png(w, h, pix):
+    """RGB PNG from pix(x, y) -> (r, g, b) (standard library only)"""
+    raw = b"".join(b"\0" + bytes(v for x in range(w) for v in pix(x, y)) for y in range(h))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def shapes(left, right):
+    """white 480x288 canvas: a filled circle on the left and a filled square on the right"""
+    def pix(x, y):
+        if (x - 120) ** 2 + (y - 144) ** 2 < 80 ** 2:
+            return left
+        if 280 <= x < 440 and 64 <= y < 224:
+            return right
+        return (255, 255, 255)
+    return "data:image/png;base64," + base64.b64encode(png(480, 288, pix)).decode()
+
+
+def test_vision(c):
+    print("== vision")
+    red, blue, green = (220, 30, 30), (30, 60, 220), (30, 170, 60)
+    q = "Answer in one line: what color is the circle on the left, and what color is the square on the right?"
+    img = lambda url: {"type": "image_url", "image_url": {"url": url}}
+    m1 = [{"role": "user", "content": [img(shapes(red, blue)), {"type": "text", "text": q}]}]
+    st, txt, pt, cached, dt = c.chat(m1, 30)
+    low = txt.lower()
+    check("describes the image (red left, blue right)", st == 200 and low.find("red") >= 0 and
+          low.find("blue") > low.find("red"), f"prompt {pt} {dt:.2f}s {txt[:70]!r}")
+    st, txt, pt2, cached, dt = c.chat(m1, 30)
+    check("re-sent image is a prefix-cache hit", st == 200 and cached == pt2, f"prompt {pt2} cached {cached} {dt:.2f}s")
+    m2 = [{"role": "user", "content": [img(shapes(blue, green)), {"type": "text", "text": q}]}]
+    st, txt, pt3, cached, dt = c.chat(m2, 30)
+    low = txt.lower()
+    check("changed image is not reused from the cache", st == 200 and cached < 32, f"prompt {pt3} cached {cached}")
+    check("answers about the new image (blue left, green right)", st == 200 and low.find("blue") >= 0 and
+          low.find("green") > low.find("blue"), repr(txt[:70]))
+    m3 = [{"role": "user", "content": [{"type": "text", "text": "Image A:"}, img(shapes(red, blue)),
+                                       {"type": "text", "text": "Image B:"}, img(shapes(green, green)),
+                                       {"type": "text", "text": "In which image is the square green? Answer A or B."}]}]
+    st, txt, pt4, cached, dt = c.chat(m3, 10)
+    check("two images in one message", st == 200 and "B" in txt and "A" not in txt.replace("Answer", ""),
+          f"prompt {pt4} cached {cached} {txt[:40]!r}")
+    bad = [{"role": "user", "content": [img("data:image/png;base64,bm90IGFuIGltYWdl"), {"type": "text", "text": "hi"}]}]
+    st, txt = c.post("/v1/chat/completions", {"messages": bad, "max_tokens": 4})
+    check("invalid image data -> 400", st == 400, txt[:90])
+
+
 def test_needle(c):
     print("== needle in a haystack")
     hay = source_text(118000)
@@ -158,12 +211,17 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     ap.add_argument("--needle", action="store_true", help="also run the long-context needle test")
+    ap.add_argument("--vision", action="store_true", help="also run the image-input tests")
+    ap.add_argument("--only", choices=["vision", "needle"], help="run only this group")
     a = ap.parse_args()
     c = Client(a.url)
-    test_cache(c)
-    test_robustness(c)
-    if a.needle:
+    if not a.only:
+        test_cache(c)
+        test_robustness(c)
+    if a.needle or a.only == "needle":
         test_needle(c)
+    if a.vision or a.only == "vision":
+        test_vision(c)
     print(f"\n{'ALL PASS' if not failed else 'FAILED: ' + ', '.join(failed)}")
     sys.exit(1 if failed else 0)
 

@@ -7,6 +7,7 @@
 #include "model.h"
 #include "sampler.h"
 #include "tokenizer.h"
+#include "vision.h"
 
 using namespace fq;
 
@@ -30,7 +31,9 @@ static void usage() {
           "  -f FILE            read the prompt text from FILE\n"
           "  --prompt-tokens N  repeat/truncate the prompt token ids to exactly N tokens (long-context benchmarks)\n"
           "  --report N         print throughput every N tokens during prefill and decode\n"
-          "  --mtp              speculative decoding with the model's MTP head (Metal; lossless)\n");
+          "  --mtp              speculative decoding with the model's MTP head (Metal; lossless)\n"
+          "  --vision-dump IMG PREFIX [--image-max-tokens N]   preprocess + encode IMG: PREFIX.patches.bin\n"
+          "                     (int32 gh, gw, then float32 patches) and PREFIX.feat.bin (float32 [tokens][hidden])\n");
 }
 
 // prints only complete UTF-8 sequences
@@ -54,7 +57,8 @@ struct Utf8Out {
 };
 
 int main(int argc, char** argv) {
-  std::string dir, prompt, system, effort = "high", test_ids, dump, backend = "metal";
+  std::string dir, prompt, system, effort = "high", test_ids, dump, backend = "metal", vis_img, vis_out;
+  int image_max_tokens = 1024;
   bool raw = false, prefill_test = false;
   int max_new = 512, bench = 0, chunk = 4096, prompt_tokens = 0, report = 0;
   Options opt;
@@ -99,6 +103,8 @@ int main(int argc, char** argv) {
     } else if (a == "--prompt-tokens") prompt_tokens = std::stoi(next());
     else if (a == "--report") report = std::stoi(next());
     else if (a == "--mtp") opt.mtp = true;
+    else if (a == "--vision-dump") { vis_img = next(); vis_out = next(); }
+    else if (a == "--image-max-tokens") image_max_tokens = std::stoi(next());
     else { usage(); return a == "-h" || a == "--help" ? 0 : 1; }
   }
   if (dir.empty()) { usage(); return 1; }
@@ -109,6 +115,32 @@ int main(int argc, char** argv) {
   Engine& model = *eng;
   const Config& c = model.cfg();
 
+  if (!vis_img.empty()) {
+    std::string bytes, err;
+    ImagePatches px;
+    FQ_CHECK(fetch_image(vis_img, bytes, err, false, true), "%s\n", err.c_str());
+    ImageOpts o;
+    int f = c.vis.patch * c.vis.merge;
+    o.max_pixels = image_max_tokens * f * f;
+    o.min_pixels = std::min(o.min_pixels, o.max_pixels);
+    FQ_CHECK(preprocess_image(bytes, c, o, px, err), "%s\n", err.c_str());
+    std::vector<float> feat;
+    double t0 = now_s();
+    FQ_CHECK(model.encode_image(px.data.data(), px.gh, px.gw, feat), "no vision tower\n");
+    double t1 = now_s();
+    FQ_CHECK(model.encode_image(px.data.data(), px.gh, px.gw, feat), "no vision tower\n");
+    fprintf(stderr, "image %dx%d -> patches %dx%d, %zu tokens; encode %.3fs (first %.3fs)\n", px.src_w, px.src_h, px.gh,
+            px.gw, feat.size() / c.hidden, now_s() - t1, t1 - t0);
+    FILE* fp = fopen((vis_out + ".patches.bin").c_str(), "wb");
+    int g[2] = {px.gh, px.gw};
+    fwrite(g, 4, 2, fp);
+    fwrite(px.data.data(), 4, px.data.size(), fp);
+    fclose(fp);
+    fp = fopen((vis_out + ".feat.bin").c_str(), "wb");
+    fwrite(feat.data(), 4, feat.size(), fp);
+    fclose(fp);
+    return 0;
+  }
   if (!test_ids.empty()) {
     std::vector<int> ids;
     size_t p = 0;

@@ -102,6 +102,35 @@ temp 1.0 × 3 seeds (defaults): 90/90 PASS, 24.8 s on average (27.5 s with depth
 After the prefill optimizations (tensor-op GEMM etc.) and the prompt-cache improvements, defaults at temp 0:
 30/30 PASS, 18.9–20.7 s, 97% prefix-cache hits.
 
+## Images (vision)
+
+- **Preprocessing** (`vision.mm`, Qwen2-VL image processor semantics): ImageIO decodes and applies the EXIF
+  orientation, then the image is resized (CoreGraphics, high-quality interpolation, on white) so that both sides are
+  multiples of 32 (patch 16 × merge 2) within [64, `--image-max-tokens`] × 32² pixels, mapped to [-1, 1] and cut into
+  16×16 patches. Each patch is repeated over the 2 temporal slots (3·2·16·16 = 1536 values) and the patches are ordered
+  by 2×2 merge block.
+- **Vision tower** (`MetalModel::encode_image`, BF16 weights, 0.9 GB, already in GPU-mapped shards): the 3D-conv patch
+  embedding is a 1536 → 1152 GEMM; the learned 48×48 position grid is bilinearly interpolated (align corners) on the
+  CPU; then 27 pre-LN blocks of 16-head attention with a 2D rotary embedding (frequencies 0..17 from the patch row,
+  18..35 from the column) and a gelu-tanh MLP, and the merger (LayerNorm, each 2×2 block as one 4608-vector, GEMM,
+  GELU, GEMM → 2048). The GEMMs are the language model's; the attention (`vis_attn`, bidirectional over the image,
+  head dim 72, simdgroup 8×8 matrix products with an online softmax) and the bias / LayerNorm / rope kernels are new.
+  A 1024-token image (4096 patches) encodes in ~0.3 s.
+- **Image tokens in the prompt**: an image part renders as `<|vision_start|><|image_pad|><|vision_end|>` and the pad
+  is expanded to one token per merged patch. Those tokens carry *virtual ids* ≥ vocab size, `[base, base + n)`, with
+  the base derived from the image's content hash (`ImageStore`). The prefix cache therefore compares images like
+  text: a re-sent image matches, a different one does not. The engine maps virtual ids back to `<|image_pad|>` for the
+  n-gram embedding (PLE) and the MTP head, and replaces their token embeddings with the vision features
+  (`embed_override`). Prompt-lookup drafting never proposes them.
+- **Interleaved M-RoPE**: each cache position has (T, H, W) rope positions (`ropeBuf_`, 3 × uint32 per position and
+  lane). Text is (p, p, p); image token k of a w-wide grid starting where text position s would be is
+  (s, s + k / w, s + k % w); the text after it continues at max + 1. Of the 32 rotary frequencies, j % 3 == 1
+  (j < 33) uses H, j % 3 == 2 (j < 30) uses W and the rest T (`mrope_section` [11, 11, 10]). The attention, the QSA
+  indexer and its compressed keys (position of the group's first token) and the MTP layer all read the same buffer.
+  For text-only prompts the result is identical to 1D RoPE.
+- **Store**: encodings are cached by content hash up to 512 MB (LRU, never evicting an image of the current request),
+  so a conversation that re-sends its images skips both the vision tower and the prefill of the image tokens.
+
 ## Development driver
 
 ```bash
@@ -280,6 +309,9 @@ token's 8 experts).
 - `ref/compare.py ref.npy engine.bin`: over 120 tokens both engines reach max rel ≈ 2e-4 and argmax 100% for decode,
   chunked prefill and FP8-dense.
 - Tokenizer: identical to tiktoken on 3 files (including one of 3,493 tokens).
+- Vision tower: `ref/vision_ref.py` (NumPy port of `Qwen4MoeVisionModel`, float64) vs the Metal encoder on the real
+  weights: relative error 1.0e-3 / 1.5e-3 (112 and 418 tokens), minimum per-token cosine 0.99992. End to end the model
+  reads text in images exactly (receipt OCR) and gets left / right and colors right (`tests/server_test.py --vision`).
 
 ## Benchmarks (ref/bench4: real dimensions, 4 layers)
 

@@ -113,6 +113,7 @@ void Generator::prefill(const std::vector<int>& p, std::vector<float>& lg, GenRe
 // cached tokens + cur + d1 and propose up to n following tokens. Returns the number proposed.
 int Generator::lookup(int cur, int d1, int* out, int n) const {
   const std::vector<int>& h = e_.tokens();
+  const int vocab = e_.cfg().vocab;
   size_t L = h.size() + 2;
   auto at = [&](size_t i) { return i < h.size() ? h[i] : i == h.size() ? cur : d1; };
   for (int g = 4; g >= 2; g--) {
@@ -123,7 +124,8 @@ int Generator::lookup(int cur, int d1, int* out, int n) const {
       for (int j = 1; j <= g && ok; j++) ok = at(e - j) == at(L - j);
       if (!ok) continue;
       int c = 0;
-      while (c < n && e + c < L) { out[c] = at(e + c); c++; }
+      // stop at image tokens (virtual ids >= vocab: never generated)
+      while (c < n && e + c < L && at(e + c) < vocab) { out[c] = at(e + c); c++; }
       return c;
     }
   }

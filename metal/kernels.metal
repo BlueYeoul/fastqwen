@@ -890,14 +890,20 @@ kernel void dn_recurrent(device const float* X [[buffer(0)]], device const float
 
 // ---------------------------------------------------------------- attention
 struct AttnArgs { uint T; uint pos0; uint nh; uint nkv; uint hd; uint rot; float theta; float eps;
-                  uint ih; uint id; uint G; uint gbudget; uint maxsel; };
+                  uint ih; uint id; uint G; uint gbudget; uint maxsel; uint ms1; uint ms2; };
 
-inline void rope_tg(threadgroup float* x, uint rot, float pos, float theta, uint tid, uint nthr) {
+// RoPE over x[0, rot) in rotate-half pairs (i, i + rot/2). Positions are (T, H, W) rope positions (RP: 3 uints per
+// cache position); interleaved M-RoPE takes frequency j's position from H if j % 3 == 1 && j < 3*ms1, from W if
+// j % 3 == 2 && j < 3*ms2, else from T. Text tokens have T == H == W (plain RoPE).
+inline void rope_tg(threadgroup float* x, uint rot, device const uint* p3, uint ms1, uint ms2, float theta, uint tid,
+                    uint nthr) {
   uint h = rot / 2;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float a = 0, b = 0, cs = 0, sn = 0;
   bool act = tid < h;
   if (act) {
+    uint c = (tid % 3 == 1 && tid < 3 * ms1) ? 1 : (tid % 3 == 2 && tid < 3 * ms2) ? 2 : 0;
+    float pos = float(p3[c]);
     // precise trig: angles reach ~1e5 rad at long context, where fast-math range reduction breaks down
     float inv = precise::divide(1.0f, precise::pow(theta, (2.0f * tid) / rot));
     float f = pos * inv;
@@ -924,13 +930,14 @@ kernel void attn_prep(device const float* QG [[buffer(0)]], device const float* 
                       device const float* Vin [[buffer(2)]], device float* Q [[buffer(3)]], device float* Gt [[buffer(4)]],
                       device half* Kc [[buffer(5)]], device half* Vc [[buffer(6)]],
                       device const float* qn [[buffer(7)]], device const float* kn [[buffer(8)]],
-                      constant AttnArgs& a [[buffer(9)]], uint g [[threadgroup_position_in_grid]],
+                      constant AttnArgs& a [[buffer(9)]], device const uint* RP [[buffer(10)]],
+                      uint g [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]], uint nthr [[threads_per_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float x[512], part[32];
   uint nhh = a.nh + a.nkv;
   uint t = g / nhh, h = g % nhh, hd = a.hd;
-  float pos = float(a.pos0 + t);
+  device const uint* pos = RP + (ulong)(a.pos0 + t) * 3;
   bool isq = h < a.nh;
   device const float* src = isq ? QG + ((ulong)t * a.nh + h) * 2 * hd : Kin + ((ulong)t * a.nkv + (h - a.nh)) * hd;
   float ss = 0;
@@ -939,7 +946,7 @@ kernel void attn_prep(device const float* QG [[buffer(0)]], device const float* 
   float inv = rsqrt(tot / hd + a.eps);
   device const float* w = isq ? qn : kn;
   for (uint i = tid; i < hd; i += nthr) x[i] = x[i] * inv * w[i];
-  rope_tg(x, a.rot, pos, a.theta, tid, nthr);
+  rope_tg(x, a.rot, pos, a.ms1, a.ms2, a.theta, tid, nthr);
   if (isq) {
     for (uint i = tid; i < hd; i += nthr) {
       Q[((ulong)t * a.nh + h) * hd + i] = x[i];
@@ -958,7 +965,7 @@ kernel void attn_prep(device const float* QG [[buffer(0)]], device const float* 
 // indexer: per (t, h in [0, ih]): h < ih -> q norm+rope into IQ; h == ih -> raw key appended to IK[pos]
 kernel void idx_prep(device const float* QK [[buffer(0)]], device float* IQ [[buffer(1)]], device float* IK [[buffer(2)]],
                      device const float* qn [[buffer(3)]], constant AttnArgs& a [[buffer(4)]],
-                     uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     device const uint* RP [[buffer(5)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                      uint nthr [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float x[512], part[32];
@@ -973,14 +980,15 @@ kernel void idx_prep(device const float* QK [[buffer(0)]], device float* IQ [[bu
   float tot = tg_sum(ss, part, sg, lane, nthr);
   float inv = rsqrt(tot / id + a.eps);
   for (uint i = tid; i < id; i += nthr) x[i] = x[i] * inv * qn[i];
-  rope_tg(x, a.rot, float(a.pos0 + t), a.theta, tid, nthr);
+  rope_tg(x, a.rot, RP + (ulong)(a.pos0 + t) * 3, a.ms1, a.ms2, a.theta, tid, nthr);
   for (uint i = tid; i < id; i += nthr) IQ[((ulong)t * a.ih + h) * id + i] = x[i];
 }
 
-// compress groups [g0, g0+n): mean of G raw keys -> norm -> rope(pos = g*G)
+// compress groups [g0, g0+n): mean of G raw keys -> norm -> rope at the rope position of the group's first token
 kernel void idx_compress(device const float* IK [[buffer(0)]], device float* KC [[buffer(1)]],
                          device const float* kn [[buffer(2)]], constant AttnArgs& a [[buffer(3)]],
-                         constant uint& g0 [[buffer(4)]], uint gi [[threadgroup_position_in_grid]],
+                         constant uint& g0 [[buffer(4)]], device const uint* RP [[buffer(5)]],
+                         uint gi [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]], uint nthr [[threads_per_threadgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float x[512], part[32];
@@ -996,7 +1004,7 @@ kernel void idx_compress(device const float* IK [[buffer(0)]], device float* KC 
   float tot = tg_sum(ss, part, sg, lane, nthr);
   float inv = rsqrt(tot / id + a.eps);
   for (uint i = tid; i < id; i += nthr) x[i] = x[i] * inv * kn[i];
-  rope_tg(x, a.rot, float(g * a.G), a.theta, tid, nthr);
+  rope_tg(x, a.rot, RP + (ulong)(g * a.G) * 3, a.ms1, a.ms2, a.theta, tid, nthr);
   for (uint i = tid; i < id; i += nthr) KC[(ulong)g * id + i] = x[i];
 }
 
@@ -1484,6 +1492,174 @@ kernel void quant_fp8_block(device const ushort* Wb [[buffer(0)]], device uchar*
   for (uint e = tid; e < 128 * 128; e += 256) {
     uint r = r0 + e / 128, c = c0 + e % 128;
     if (r < rows && c < cols) Q[(ulong)r * cols + c] = f32_to_e4m3(bf16f(Wb[(ulong)r * cols + c]) * inv);
+  }
+}
+
+
+// image rows: H[row, s, :] = OV[k, :] for every stream s (vision features replace the token embedding)
+kernel void embed_override(device float* H [[buffer(0)]], device const float* OV [[buffer(1)]],
+                           device const uint* ROWS [[buffer(2)]], constant uint& hs [[buffer(3)]],
+                           constant uint& hc [[buffer(4)]], constant uint& n [[buffer(5)]],
+                           uint i [[thread_position_in_grid]]) {
+  if (i >= n) return;
+  uint c = i % hs, s = (i / hs) % hc, k = i / (hs * hc);
+  H[((ulong)ROWS[k] * hc + s) * hs + c] = OV[(ulong)k * hs + c];
+}
+
+// ------------------------------------------------------------------------------------------------ vision tower
+struct VisArgs { uint N; uint Np; uint nh; uint hd; float theta; float scale; };
+
+inline float gelu_tanh_f(float x) {
+  return 0.5f * x * (1.0f + precise::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+inline float erf_f(float x) {  // Abramowitz & Stegun 7.1.26 (|error| < 1.5e-7)
+  float s = sign(x), a = fabs(x), t = 1.0f / (1.0f + 0.3275911f * a);
+  float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) *
+                       t * precise::exp(-a * a);
+  return s * y;
+}
+
+// LayerNorm (with bias) of one row per threadgroup
+kernel void vis_layernorm(device const float* X [[buffer(0)]], device const float* W [[buffer(1)]],
+                          device const float* B [[buffer(2)]], device float* Y [[buffer(3)]],
+                          constant uint& cols [[buffer(4)]], constant float& eps [[buffer(5)]],
+                          uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint nthr [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[32];
+  device const float* x = X + (ulong)r * cols;
+  float s = 0;
+  for (uint i = tid; i < cols; i += nthr) s += x[i];
+  float mean = tg_sum(s, part, sg, lane, nthr) / cols;
+  float v = 0;
+  for (uint i = tid; i < cols; i += nthr) { float d = x[i] - mean; v += d * d; }
+  float inv = rsqrt(tg_sum(v, part, sg, lane, nthr) / cols + eps);
+  for (uint i = tid; i < cols; i += nthr) Y[(ulong)r * cols + i] = (x[i] - mean) * inv * W[i] + B[i];
+}
+// Y = act(Y + b): act 0 none, 1 gelu (tanh), 2 gelu (erf)
+kernel void vis_bias_act(device float* Y [[buffer(0)]], device const float* b [[buffer(1)]],
+                         constant uint& cols [[buffer(2)]], constant uint& n [[buffer(3)]],
+                         constant uint& act [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+  if (i >= n) return;
+  float v = Y[i] + b[i % cols];
+  if (act == 1) v = gelu_tanh_f(v);
+  else if (act == 2) v = 0.5f * v * (1.0f + erf_f(v * 0.7071067811865476f));
+  Y[i] = v;
+}
+// X += Y + b (residual)
+kernel void vis_bias_residual(device float* X [[buffer(0)]], device const float* Y [[buffer(1)]],
+                              device const float* b [[buffer(2)]], constant uint& cols [[buffer(3)]],
+                              constant uint& n [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+  if (i < n) X[i] += Y[i] + b[i % cols];
+}
+// qkv bias + 2D rotary embedding (rotate-half pairs (j, j + hd/2); frequency j < hd/4 uses the patch row, the rest
+// the column) -> Q (pre-scaled), K, V as [Np][nh*hd]. One thread per (patch, head, j < hd/2).
+kernel void vis_qkv_rope(device const float* QKV [[buffer(0)]], device const float* bq [[buffer(1)]],
+                         device const uint* RP [[buffer(2)]], device float* Q [[buffer(3)]],
+                         device float* K [[buffer(4)]], device float* V [[buffer(5)]],
+                         constant VisArgs& a [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+  uint hh = a.hd / 2, qq = hh / 2;
+  if (i >= a.Np * a.nh * hh) return;
+  uint j = i % hh, h = (i / hh) % a.nh, n = i / (hh * a.nh), D = a.nh * a.hd;
+  device const float* row = QKV + (ulong)n * 3 * D;
+  uint c0 = h * a.hd + j, c1 = c0 + hh;
+  float q0 = row[c0] + bq[c0], q1 = row[c1] + bq[c1];
+  float k0 = row[D + c0] + bq[D + c0], k1 = row[D + c1] + bq[D + c1];
+  float pos = float(j < qq ? RP[2 * n] : RP[2 * n + 1]);
+  uint fj = j < qq ? j : j - qq;
+  float f = pos * precise::divide(1.0f, precise::pow(a.theta, (2.0f * fj) / float(hh)));
+  float cs = precise::cos(f), sn = precise::sin(f);
+  ulong o = (ulong)n * D;
+  Q[o + c0] = (q0 * cs - q1 * sn) * a.scale;
+  Q[o + c1] = (q1 * cs + q0 * sn) * a.scale;
+  K[o + c0] = k0 * cs - k1 * sn;
+  K[o + c1] = k1 * cs + k0 * sn;
+  V[o + c0] = row[2 * D + c0] + bq[2 * D + c0];
+  V[o + c1] = row[2 * D + c1] + bq[2 * D + c1];
+}
+// Bidirectional attention over the N patches of one image, head_dim 72: threadgroup = (32 queries, head), 4
+// simdgroups of 8 query rows. Blocks of 32 keys; Q.K^T and P.V as 8x8 matrix products, online softmax per row
+// (4 lanes per row). Rows >= N are padding (keys masked, outputs not written).
+#define VA_HD 72
+#define VA_KS 76
+kernel void vis_attn(device const float* Q [[buffer(0)]], device const float* K [[buffer(1)]],
+                     device const float* V [[buffer(2)]], device float* O [[buffer(3)]],
+                     constant VisArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint HD = VA_HD, KS = VA_KS, KB = 32, NT = HD / 8;
+  threadgroup float Ks[KB * KS], Vs[KB * KS], Sp[4 * 8 * KB], Dg[4 * 64], Lr[32];
+  threadgroup float* Qs = Ks;  // Q staging (before the key loop) and output staging (after it) share the K tile
+  uint qb = tg.x * 32, h = tg.y, D = a.nh * HD;
+  for (uint i = tid; i < 32 * HD; i += 128) {
+    uint r = i / HD, c = i % HD;
+    Qs[r * KS + c] = Q[(ulong)(qb + r) * D + h * HD + c];
+  }
+  for (uint i = tid; i < 4 * 64; i += 128) Dg[i] = 0;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_float8x8 qt[NT], acc[NT];
+  for (uint d = 0; d < NT; d++) {
+    simdgroup_load(qt[d], Qs + sg * 8 * KS + d * 8, KS);
+    acc[d] = simdgroup_float8x8(0);
+  }
+  float m = -INFINITY, l = 0;  // softmax state of row r (the 4 lanes of a row agree)
+  uint r = lane / 4, cq = (lane % 4) * 8;
+  threadgroup float* sp = Sp + sg * 8 * KB;
+  for (uint jb = 0; jb < a.N; jb += KB) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < KB * HD; i += 128) {
+      uint rr = i / HD, c = i % HD;
+      ulong o = (ulong)(jb + rr) * D + h * HD + c;
+      Ks[rr * KS + c] = K[o];
+      Vs[rr * KS + c] = V[o];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint jt = 0; jt < KB / 8; jt++) {
+      simdgroup_float8x8 sc(0), kt;
+      for (uint d = 0; d < NT; d++) {
+        simdgroup_load(kt, Ks + jt * 8 * KS + d * 8, KS, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(sc, qt[d], kt, sc);
+      }
+      simdgroup_store(sc, sp + jt * 8, KB);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float s[8], mx = -INFINITY;
+    for (uint c = 0; c < 8; c++) {
+      s[c] = jb + cq + c < a.N ? sp[r * KB + cq + c] : -INFINITY;
+      mx = max(mx, s[c]);
+    }
+    mx = max(mx, simd_shuffle_xor(mx, 1));
+    mx = max(mx, simd_shuffle_xor(mx, 2));
+    float mn = max(m, mx), corr = exp(m - mn), ps = 0;
+    for (uint c = 0; c < 8; c++) {
+      float pw = exp(s[c] - mn);
+      sp[r * KB + cq + c] = pw;
+      ps += pw;
+    }
+    ps += simd_shuffle_xor(ps, 1);
+    ps += simd_shuffle_xor(ps, 2);
+    l = l * corr + ps;
+    m = mn;
+    if (lane % 4 == 0) Dg[sg * 64 + r * 9] = corr;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 dg, pt, vt;
+    simdgroup_load(dg, Dg + sg * 64, 8);
+    for (uint i = 0; i < NT; i++) simdgroup_multiply(acc[i], dg, acc[i]);
+    for (uint kk = 0; kk < KB / 8; kk++) {
+      simdgroup_load(pt, sp + kk * 8, KB);
+      for (uint i = 0; i < NT; i++) {
+        simdgroup_load(vt, Vs + kk * 8 * KS + i * 8, KS);
+        simdgroup_multiply_accumulate(acc[i], pt, vt, acc[i]);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = 0; i < NT; i++) simdgroup_store(acc[i], Qs + sg * 8 * KS + i * 8, KS);
+  if (lane % 4 == 0) Lr[sg * 8 + r] = l;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = tid; i < 32 * HD; i += 128) {
+    uint rr = i / HD, c = i % HD;
+    if (qb + rr < a.N) O[(ulong)(qb + rr) * D + h * HD + c] = Qs[rr * KS + c] / Lr[rr];
   }
 }
 

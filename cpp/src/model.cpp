@@ -55,6 +55,28 @@ Config Config::load(const std::string& dir) {
   c.idx_budget = (int)j["indexer_budget"].i();
   c.idx_ratio = (int)j["indexer_compress_ratio"].i();
   FQ_CHECK(j["indexer_kv_heads"].i() == 1, "indexer_kv_heads must be 1\n");
+  if (auto* ms = rp.find("mrope_section")) {
+    FQ_CHECK(rp.find("mrope_interleaved") && rp["mrope_interleaved"].b, "only interleaved M-RoPE is supported\n");
+    c.mrope_h = (int)ms->arr[1].i();
+    c.mrope_w = (int)ms->arr[2].i();
+  }
+  if (const Json* v = root.find("vision_config")) {
+    const Json& vc = *v;
+    c.vis.depth = (int)vc["depth"].i();
+    c.vis.hidden = (int)vc["hidden_size"].i();
+    c.vis.heads = (int)vc["num_heads"].i();
+    c.vis.inter = (int)vc["intermediate_size"].i();
+    c.vis.patch = (int)vc["patch_size"].i();
+    c.vis.merge = (int)vc["spatial_merge_size"].i();
+    c.vis.temporal = (int)vc["temporal_patch_size"].i();
+    c.vis.out = (int)vc["out_hidden_size"].i();
+    c.vis.n_pos = (int)vc["num_position_embeddings"].i();
+    if (const Json* r = vc.find("rope_parameters"))
+      if (r->is_obj() && r->find("rope_theta")) c.vis.theta = (float)(*r)["rope_theta"].d();
+    c.image_token = (int)root["image_token_id"].i();
+    c.vision_start = (int)root["vision_start_token_id"].i();
+    c.vision_end = (int)root["vision_end_token_id"].i();
+  }
   return c;
 }
 

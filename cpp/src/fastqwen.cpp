@@ -16,6 +16,7 @@
 #include "memstat.h"
 #include "metal_model.h"
 #include "tokenizer.h"
+#include "vision.h"
 
 using namespace fq;
 
@@ -45,6 +46,8 @@ static void usage(FILE* f) {
           "                           caches (e.g. a UI's title requests between chat turns). Memory is committed\n"
           "                           only for the positions written\n"
           "      --no-warmup          skip the warm-up pass at startup\n"
+          "      --image-max-tokens N max tokens per image, 64..16384 (default 1024; larger images are downscaled)\n"
+          "      --no-vision          do not load the vision tower (text only)\n"
           "\n"
           "sampling (defaults; requests may override):\n"
           "      --temp T             temperature (default 1.0, 0 = greedy)\n"
@@ -60,12 +63,14 @@ static void usage(FILE* f) {
           "      --port P             (default 8080)\n"
           "      --api-key KEY        require 'Authorization: Bearer KEY' (default: $FASTQWEN_API_KEY)\n"
           "      --alias NAME         model id reported by the API (default: model directory name)\n"
+          "      --no-image-urls      accept images only as data: URLs (no http(s) downloads by the server)\n"
           "      memory: logged at startup and per request; GET /memory, /props, /health, /metrics (Prometheus)\n"
           "\n"
           "run:\n"
           "  -p, --prompt TEXT        one-shot prompt (otherwise interactive; /reset, /exit)\n"
           "  -f, --file FILE          read the prompt from FILE\n"
           "  -s, --system TEXT        system prompt\n"
+          "  -i, --image FILE         attach an image to the first message (repeatable)\n"
           "      --hide-reasoning     do not print the reasoning\n",
           kVersion);
 }
@@ -76,7 +81,9 @@ struct Settings {
   float temp = 1.0f, top_p = 0.95f, presence = 0.f, draft_p_min = 0.f;
   int top_k = 20;
   long long seed = -1;
-  bool warmup = true, hide_reasoning = false;
+  bool warmup = true, hide_reasoning = false, vision = true, image_urls = true;
+  int image_max_tokens = 1024;
+  std::vector<std::string> images;
   DenseFP8 dense = DenseFP8::Main;
 };
 
@@ -91,6 +98,7 @@ struct Runtime {
   std::unique_ptr<Engine> eng;
   std::unique_ptr<Tokenizer> tok;
   std::unique_ptr<Generator> gen;
+  std::unique_ptr<ImageStore> images;  // encoded images (guarded by mu)
   std::mutex mu;  // one generation at a time (single sequence engine)
   std::atomic<bool> ready{false};
   std::atomic<int> waiting{0};
@@ -166,6 +174,7 @@ struct Runtime {
     opt.mtp_depth = S.draft_max;
     opt.snapshots = S.cache_slots;
     opt.lanes = S.cache_lanes;
+    opt.vision = S.vision;
     FQ_CHECK(metal_available(), "no Metal device\n");
     eng = make_metal_engine(S.dir, opt);
     tok = std::make_unique<Tokenizer>(S.dir);
@@ -175,6 +184,10 @@ struct Runtime {
                                       std::vector<int>{tok->special("<|im_end|>"), tok->special("<|endoftext|>")},
                                       S.draft_max, S.draft_p_min);
     gen->set_message_token(tok->special("<|im_start|>"));
+    if (eng->has_vision()) {
+      images = std::make_unique<ImageStore>(eng->cfg().vocab);
+      eng->set_image_store(images.get());
+    }
     if (S.warmup) {
       // one prompt-sized pass pages the weights in and touches most experts, so the first request runs warm
       double t0 = now_s();
@@ -215,6 +228,98 @@ static std::string rand_id(const char* prefix) {
   std::string s = prefix;
   for (int i = 0; i < 24; i++) s += al[r() % 62];
   return s;
+}
+
+// ------------------------------------------------------------------------------------------------ images
+struct PendingImage {
+  uint64_t key = 0;
+  ImagePatches px;
+  int tokens = 0;
+};
+
+struct ImageError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+// URL / data of an image content part: OpenAI {"type":"image_url","image_url":{"url":..}} (or a bare string),
+// {"type":"image","image":..} and Anthropic-style {"type":"image","source":{"type":"base64","media_type","data"}}
+static std::string image_part_url(const Json& part) {
+  for (const char* k : {"image_url", "image"}) {
+    const Json* v = part.find(k);
+    if (!v) continue;
+    if (v->is_str()) return v->str;
+    if (v->is_obj() && v->find("url") && (*v)["url"].is_str()) return (*v)["url"].str;
+  }
+  if (const Json* src = part.find("source"); src && src->is_obj()) {
+    if (src->get_str("type") == "base64")
+      return "data:" + src->get_str("media_type") + ";base64," + src->get_str("data");
+    if (src->find("url")) return src->get_str("url");
+  }
+  throw ImageError("image content part has no image URL or data");
+}
+
+// fetch + decode + resize + patchify (no GPU, no shared state: runs before taking the engine lock)
+static std::vector<PendingImage> load_images(const Runtime& R, const std::vector<Json>& parts, bool allow_files) {
+  std::vector<PendingImage> out;
+  if (parts.empty()) return out;
+  if (!R.images) throw ImageError("this model has no vision tower loaded");
+  const Config& c = R.eng->cfg();
+  int f = c.vis.patch * c.vis.merge;
+  ImageOpts o;
+  o.max_pixels = R.S.image_max_tokens * f * f;
+  o.min_pixels = std::min(o.min_pixels, o.max_pixels);
+  for (size_t i = 0; i < parts.size(); i++) {
+    std::string bytes, err;
+    PendingImage p;
+    std::string where = parts.size() > 1 ? " (image " + std::to_string(i + 1) + ")" : "";
+    if (!fetch_image(image_part_url(parts[i]), bytes, err, R.S.image_urls, allow_files)) throw ImageError(err + where);
+    if (!preprocess_image(bytes, c, o, p.px, err)) throw ImageError(err + where);
+    int g[2] = {p.px.gh, p.px.gw};
+    p.key = hash_bytes(g, sizeof g, hash_bytes(bytes.data(), bytes.size()));
+    p.tokens = p.px.gh / c.vis.merge * (p.px.gw / c.vis.merge);
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
+static size_t expanded_size(const std::vector<int>& ids, const std::vector<PendingImage>& imgs) {
+  size_t n = ids.size();
+  for (auto& p : imgs) n += p.tokens - 1;
+  return n;
+}
+
+// encode the images not in the store yet and replace each <|image_pad|> by the image's virtual ids. Caller holds R.mu.
+static std::vector<int> expand_images(Runtime& R, const std::vector<int>& ids, std::vector<PendingImage>& imgs,
+                                      double* t_encode = nullptr) {
+  if (imgs.empty()) return ids;
+  const Config& c = R.eng->cfg();
+  R.images->begin_request();
+  std::vector<const ImageEntry*> ents;
+  double t0 = now_s();
+  for (auto& p : imgs) {
+    const ImageEntry* e = R.images->find(p.key);
+    if (!e) {
+      std::vector<float> feat;
+      FQ_CHECK(R.eng->encode_image(p.px.data.data(), p.px.gh, p.px.gw, feat), "encode_image failed\n");
+      e = &R.images->add(p.key, p.px.gh / c.vis.merge, p.px.gw / c.vis.merge, std::move(feat));
+    }
+    ents.push_back(e);
+  }
+  if (t_encode) *t_encode = now_s() - t0;
+  // entries stay valid: add() never evicts entries of the current request
+  std::vector<int> out;
+  out.reserve(expanded_size(ids, imgs));
+  size_t k = 0;
+  for (int t : ids) {
+    if (t == c.image_token && k < ents.size()) {
+      for (int j = 0; j < ents[k]->n; j++) out.push_back(ents[k]->base + j);
+      k++;
+    } else {
+      out.push_back(t);
+    }
+  }
+  FQ_CHECK(k == ents.size(), "image placeholders (%zu) != images (%zu)\n", k, ents.size());
+  return out;
 }
 
 // ------------------------------------------------------------------------------------------------ server
@@ -340,6 +445,7 @@ void complete(Runtime& R, const Json& req, HttpConn& c, bool chat) {
   std::vector<int> ids;
   std::string effort;
   bool tools = false;
+  std::vector<PendingImage> imgs;
   if (chat) {
     try {
       effort = resolve_effort(req, R.S.effort);
@@ -347,8 +453,12 @@ void complete(Runtime& R, const Json& req, HttpConn& c, bool chat) {
       if (const Json* tc = req.find("tool_choice"); tc && tc->is_str() && tc->str == "none") tl = nullptr;
       tools = tl && tl->is_arr() && !tl->arr.empty();
       if (!req.find("messages")) throw ChatError("'messages' is required");
-      ids = render_chat(*R.tok, req["messages"], tl, effort);
+      std::vector<Json> parts;
+      ids = render_chat(*R.tok, req["messages"], tl, effort, R.images ? &parts : nullptr);
+      imgs = load_images(R, parts, false);
     } catch (const ChatError& e) {
+      throw ApiError(400, e.what());
+    } catch (const ImageError& e) {
       throw ApiError(400, e.what());
     }
   } else {
@@ -367,8 +477,9 @@ void complete(Runtime& R, const Json& req, HttpConn& c, bool chat) {
     }
   }
   if (ids.empty()) throw ApiError(400, "empty prompt");
-  if (R.gen->room((int)ids.size()) < 1)
-    throw ApiError(400, "prompt is too long (" + std::to_string(ids.size()) + " tokens; context size " +
+  size_t n_ids = expanded_size(ids, imgs);
+  if (R.gen->room((int)n_ids) < 1)
+    throw ApiError(400, "prompt is too long (" + std::to_string(n_ids) + " tokens; context size " +
                             std::to_string(R.S.ctx) + ")");
 
   const std::string id = rand_id(chat ? "chatcmpl-" : "cmpl-");
@@ -423,6 +534,15 @@ void complete(Runtime& R, const Json& req, HttpConn& c, bool chat) {
   std::unique_lock<std::mutex> lock(R.mu);
   R.waiting--;
   if (c.peer_closed()) return;  // client gave up while queued
+  double t_img = 0;
+  ids = expand_images(R, ids, imgs, &t_img);
+  if (!imgs.empty()) {
+    int nt = 0;
+    for (auto& p : imgs) nt += p.tokens;
+    fprintf(stderr, "[fq] %zu image(s), %d tokens, encoded in %.2fs (store: %zu images, %s)\n", imgs.size(), nt,
+            t_img, R.images->count(),
+            fmt_bytes(R.images->bytes()).c_str());
+  }
   if (P.stream) {
     if (!c.begin_stream(200, "text/event-stream")) return;
     if (chat) {
@@ -561,6 +681,10 @@ void handle(Runtime& R, const HttpRequest& rq, HttpConn& c) {
       j.set("model_path", Json::string(R.S.dir));
       j.set("model_alias", Json::string(R.model_id));
       j.set("build_info", Json::string(std::string("fastqwen ") + kVersion));
+      Json mo = Json::object();  // llama.cpp web UI: enables image upload
+      mo.set("vision", Json::boolean(R.images != nullptr));
+      mo.set("audio", Json::boolean(false));
+      j.set("modalities", mo);
       j.set("memory", R.mem_json());
       send_json(c, 200, j);
       return;
@@ -695,9 +819,38 @@ static int run_chat(Runtime& R) {
     }
     Json um = Json::object();
     um.set("role", Json::string("user"));
-    um.set("content", Json::string(user));
+    if (!R.S.images.empty()) {  // --image: attached to the first message
+      Json parts = Json::array();
+      for (auto& f : R.S.images) {
+        Json p = Json::object();
+        p.set("type", Json::string("image"));
+        p.set("image", Json::string(f));
+        parts.push(p);
+      }
+      Json t = Json::object();
+      t.set("type", Json::string("text"));
+      t.set("text", Json::string(user));
+      parts.push(t);
+      um.set("content", parts);
+      R.S.images.clear();
+    } else {
+      um.set("content", Json::string(user));
+    }
     messages.push(um);
-    std::vector<int> ids = render_chat(*R.tok, messages, nullptr, R.S.effort);
+    std::vector<Json> parts;
+    std::vector<int> ids;
+    try {
+      ids = render_chat(*R.tok, messages, nullptr, R.S.effort, R.images ? &parts : nullptr);
+      std::vector<PendingImage> imgs = load_images(R, parts, true);
+      double t_img = 0;
+      ids = expand_images(R, ids, imgs, &t_img);
+      if (!imgs.empty()) fprintf(stderr, "%s[%zu image(s) encoded in %.2fs]%s\n", dim, imgs.size(), t_img, rst);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "error: %s\n", e.what());
+      if (oneshot) return 1;
+      messages.arr.pop_back();
+      continue;
+    }
     ChatParser parser(*R.tok, R.S.effort != "off", false, {});
     bool inReasoning = false;
     smp.seen.clear();
@@ -783,6 +936,10 @@ int main(int argc, char** argv) {
     else if (a == "-f" || a == "--file") S.prompt = read_file(next());
     else if (a == "-s" || a == "--system") S.system = next();
     else if (a == "--hide-reasoning") S.hide_reasoning = true;
+    else if (a == "-i" || a == "--image") S.images.push_back(next());
+    else if (a == "--image-max-tokens") S.image_max_tokens = (int)num();
+    else if (a == "--no-image-urls") S.image_urls = false;
+    else if (a == "--no-vision") S.vision = false;
     else if (a == "-h" || a == "--help") { usage(stdout); return 0; }
     else if (a == "--version") { printf("fastqwen %s\n", kVersion); return 0; }
     else { fprintf(stderr, "unknown option: %s\n\n", a.c_str()); usage(stderr); return 1; }
@@ -799,6 +956,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "--reasoning-effort: off | low | high | xhigh\n");
     return 1;
   }
+  if (S.image_max_tokens < 64 || S.image_max_tokens > 16384) { fprintf(stderr, "--image-max-tokens: 64..16384\n"); return 1; }
   if (S.ctx < 256 || S.batch < 1) { fprintf(stderr, "invalid --ctx-size / --batch-size\n"); return 1; }
   while (!S.dir.empty() && S.dir.back() == '/') S.dir.pop_back();
   R.model_id = S.alias.empty() ? S.dir.substr(S.dir.find_last_of('/') + 1) : S.alias;

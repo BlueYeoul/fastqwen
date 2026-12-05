@@ -30,7 +30,9 @@ struct Renderer {
   void sp(const std::string& t) { if (!t.empty()) segs.push_back({t, true}); }
   void dt(const std::string& t) { if (!t.empty()) segs.push_back({t, false}); }
 
-  static void content(std::vector<Seg>& out, const Json* c) {
+  std::vector<Json>* images = nullptr;  // image parts in prompt order (nullptr: images not supported)
+
+  void content(std::vector<Seg>& out, const Json* c) {
     if (!c || c->is_null()) return;
     auto add = [&](const std::string& t) { if (!t.empty()) out.push_back({t, false}); };
     if (c->is_str()) { add(c->str); return; }
@@ -39,9 +41,15 @@ struct Renderer {
         if (part.is_str()) { add(part.str); continue; }
         std::string type = part.get_str("type");
         if (type == "text") add(part.get_str("text"));
-        else if (type == "image" || type == "image_url" || type == "video" || type == "video_url" ||
+        else if ((type == "image" || type == "image_url") && images) {
+          out.push_back({"<|vision_start|><|image_pad|><|vision_end|>", true});
+          images->push_back(part);
+        } else if (type == "image" || type == "image_url" || type == "video" || type == "video_url" ||
                  type == "audio" || type == "audio_url" || type == "input_audio")
-          throw ChatError("this server is text-only: content part type '" + type + "' is not supported");
+          throw ChatError("content part type '" + type + "' is not supported" +
+                          (images || type.rfind("image", 0) != 0
+                               ? std::string()
+                               : " (no vision: the model has no vision weights or runs with --no-vision)"));
         else throw ChatError("unsupported content part type: '" + type + "'");
       }
       return;
@@ -228,7 +236,8 @@ std::vector<Json> reorder_tool_results(const std::vector<Json>& msgs) {
 
 }  // namespace
 
-std::vector<int> render_chat(const Tokenizer& tok, const Json& messages, const Json* tools, const std::string& effort) {
+std::vector<int> render_chat(const Tokenizer& tok, const Json& messages, const Json* tools, const std::string& effort,
+                             std::vector<Json>* images) {
   if (!messages.is_arr() || messages.arr.empty()) throw ChatError("'messages' must be a non-empty array");
   std::vector<Json> msgs;
   for (const Json& m0 : messages.arr) {
@@ -248,18 +257,19 @@ std::vector<int> render_chat(const Tokenizer& tok, const Json& messages, const J
   std::vector<Json> tl = normalize_tools(tools);  // tools go into the first (effort) system turn
 
   Renderer R;
+  R.images = images;
   for (size_t i = 0; i < msgs.size(); i++) {
     const Json& m = msgs[i];
     std::string role = m.get_str("role");
     if (role == "system") R.system(m, i == 0 && !tl.empty() ? &tl : nullptr);
     else if (role == "user") {
       R.sp("<|im_start|>user\n");
-      Renderer::content(R.segs, m.find("content"));
+      R.content(R.segs, m.find("content"));
       R.sp("<|im_end|>\n");
     } else if (role == "assistant") R.assistant(m);
     else {  // tool
       R.sp("<|im_start|>tool\n");
-      Renderer::content(R.segs, m.find("content"));
+      R.content(R.segs, m.find("content"));
       R.sp("\n<|im_end|>\n");
     }
   }

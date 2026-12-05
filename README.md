@@ -15,6 +15,7 @@ llama-server-style HTTP server or an interactive terminal chat.
 | Context | 64k tokens by default (QSA sparse attention + DeltaNet keep generation speed nearly flat as the context grows) |
 | Tool-calling agent loop | 30 chained calls, 30/30 correct, ~19–21 s (97% prefix-cache hits) |
 | Prompt cache | Reuses the conversation after editing the last message, regenerating, switching branches, or an unrelated request in between |
+| Images | Vision tower on the GPU: a 1024-token image (default cap) encodes in ~0.3 s; re-sent images hit the prompt cache |
 | Memory | 4.4 GB process footprint + memory-mapped weights (38 GB GPU-mapped; the 17.9 GB n-gram table is read from SSD on demand) |
 
 ## Requirements
@@ -80,7 +81,10 @@ Without `-m`, `$FASTQWEN_MODEL` is used. OpenAI-compatible clients such as Open 
 | `--api-key KEY` | `$FASTQWEN_API_KEY` | Require `Authorization: Bearer KEY` (except `/health`) |
 | `--alias NAME` | directory name | Model id reported by the API |
 | `--no-warmup` | | Skip the warm-up pass at startup |
-| `run` only: `-p TEXT`, `-f FILE`, `-s TEXT`, `--hide-reasoning` | | One-shot prompt, prompt from a file, system prompt, hide the reasoning |
+| `--image-max-tokens N` | 1024 | Max tokens per image (64..16384, 32×32 pixels each). Larger images are downscaled |
+| `--no-image-urls` | | Accept images only as `data:` URLs (the server downloads no http(s) URLs) |
+| `--no-vision` | | Do not load the vision tower |
+| `run` only: `-p TEXT`, `-f FILE`, `-s TEXT`, `-i FILE`, `--hide-reasoning` | | One-shot prompt, prompt from a file, system prompt, attach an image to the first message (repeatable), hide the reasoning |
 
 ## API
 
@@ -94,7 +98,29 @@ Without `-m`, `$FASTQWEN_MODEL` is used. OpenAI-compatible clients such as Open 
 - `POST /v1/completions`: `prompt` as a string (special tokens recognized) or an array of token ids. No chat template.
 - `GET /v1/models`, `GET /health` (503 while loading; number of waiting requests), `GET /props`, `POST /tokenize`, `POST /detokenize`.
 - `GET /memory` (memory breakdown, JSON in bytes), `GET /metrics` (Prometheus: request / token / cache counters and memory gauges).
-- Text only (image / audio parts return 400); only `n = 1`.
+- Images: see below. Video and audio parts return 400; only `n = 1`.
+
+## Images
+
+Image content parts go anywhere in a message, several per message:
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":[
+  {"type":"image_url","image_url":{"url":"data:image/png;base64,'"$(base64 -i photo.png)"'"}},
+  {"type":"text","text":"What is in this picture?"}]}]}'
+```
+
+```bash
+fastqwen run -m Qwen4-35B-A3B-FP8 -i photo.jpg -p "Transcribe the text in this image."
+```
+
+- Sources: `data:` URLs (base64), `http(s)://` URLs (unless `--no-image-urls`), and local paths with `run -i`.
+  Also accepted: `{"type":"image","image":URL}` and Anthropic-style `{"type":"image","source":{"type":"base64",...}}`.
+- Formats: whatever macOS ImageIO decodes (PNG, JPEG, HEIC, GIF, WebP, TIFF, BMP). EXIF orientation is applied.
+- An image becomes one token per 32×32 pixels after resizing so that both sides are multiples of 32 (aspect ratio
+  kept, 64 to `--image-max-tokens` tokens). An 800×500 image is 400 tokens.
+- Encoded images are kept (up to 512 MB) and identified by content, so a conversation that re-sends its images
+  reuses both the encoding and the prompt cache. A different image in the same place is never mistaken for a cached one.
 
 ## Prompt cache
 
@@ -158,7 +184,8 @@ The optimization history and measurements are in the [implementation notes](docs
 | Script | What it checks |
 |---|---|
 | `tests/tiny_check.sh` | Engine logits vs the NumPy reference on small random checkpoints (`ref/tiny*`), decode and chunked prefill, 10 cases |
-| `tests/server_test.py --url URL [--needle]` | Against a running server: 6 prompt-cache situations, concurrent requests, client disconnects, invalid input, a 44k-token needle-in-a-haystack |
+| `tests/server_test.py --url URL [--needle] [--vision]` | Against a running server: 6 prompt-cache situations, concurrent requests, client disconnects, invalid input, a 44k-token needle-in-a-haystack, image inputs (colors and positions, cache hits for re-sent images, two images per message) |
+| `ref/vision_ref.py DIR PREFIX` | Vision-tower features of the Metal engine (`fastqwen-cpp --vision-dump IMAGE PREFIX`) vs a NumPy port of the reference |
 | `bench/toolcall_bench.py --url URL` | Accuracy and turn latency of a 30-call chained tool-calling agent loop with thinking off |
 
 ```bash
@@ -166,7 +193,7 @@ tests/tiny_check.sh
 ```
 
 ```bash
-python3 tests/server_test.py --url http://127.0.0.1:8080 --needle
+python3 tests/server_test.py --url http://127.0.0.1:8080 --needle --vision
 ```
 
 ```bash
@@ -204,6 +231,7 @@ cpp/src/
   metal_model.mm    Metal engine (weight mapping, forward, snapshots, cache lanes)
   model.cpp         CPU engine (reference for validation)
   chat.cpp          chat template, tool-call parsing
+  vision.mm         image decoding / resizing into patches, image fetching, store of encoded images
   http.cpp json.h   minimal HTTP server / JSON
   tokenizer.cpp     tiktoken-compatible BPE
   iopool.h          parallel reads of the n-gram table
@@ -212,14 +240,14 @@ metal/kernels.metal all GPU kernels (shared by C++ and Swift)
 swift/              Swift + Metal engine
 tests/              regression tests
 bench/              tool-calling bench
-ref/                NumPy reference (qwen4_ref.py), test-checkpoint generator and configs
+ref/                NumPy references (qwen4_ref.py, vision_ref.py), test-checkpoint generator and configs
 scripts/            model download, shader generation, misaligned-checkpoint helper
 docs/               implementation notes
 ```
 
 ## Limitations
 
-- One model (Qwen4-35B-A3B-FP8), macOS / Apple Silicon only, text only.
+- One model (Qwen4-35B-A3B-FP8), macOS / Apple Silicon only. Text and images; no video or audio. The Swift engine is text only.
 - Single-sequence engine: requests are processed one at a time (the rest wait). No batching.
 - The prompt cache can only go back to snapshot positions. If the prompt changes before its last message, processing restarts from the nearest earlier snapshot.
 - No low-bit quantization (FP8 only).

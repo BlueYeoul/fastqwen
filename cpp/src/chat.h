@@ -15,7 +15,10 @@ struct ChatError : std::runtime_error {
 };
 
 // effort: "off" | "low" | "high" | "xhigh" (already resolved, see resolve_effort)
-std::vector<int> render_chat(const Tokenizer& tok, const Json& messages, const Json* tools, const std::string& effort);
+// images: if given, image content parts render as <|vision_start|><|image_pad|><|vision_end|> (one pad token each,
+// to be expanded by the caller) and are appended here in prompt order; otherwise they are an error.
+std::vector<int> render_chat(const Tokenizer& tok, const Json& messages, const Json* tools, const std::string& effort,
+                             std::vector<Json>* images = nullptr);
 
 // OpenAI / vLLM / llama.cpp request knobs -> effective effort. Throws ChatError on conflicts.
 std::string resolve_effort(const Json& req, const std::string& server_default);
