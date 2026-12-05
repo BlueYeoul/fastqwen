@@ -111,7 +111,7 @@ prefix in all of these cases:
 The model's DeltaNet layers cannot rewind their recurrent state, so the engine snapshots it at the end of each prompt
 and where its last message starts (and every 8192 tokens in long prompts). The attention cache is split into two
 lanes, and a request that shares no prefix with the cached conversation goes to the other lane. See the
-[implementation notes](docs/implementation.md#프롬프트-캐시-구현) for details.
+[implementation notes](docs/implementation.md#prompt-cache-implementation) for details.
 
 ## Memory
 
@@ -149,7 +149,7 @@ M5 Pro, defaults with `--draft mtp`.
 
 Generation is bound by memory bandwidth, so there is little room left while keeping FP8 weights.
 At 8k, prompt processing takes 0.91 ms per token: MoE 0.33, DeltaNet 0.26, attention 0.15, hyper-connections 0.15 ms.
-The optimization history and measurements are in the [implementation notes](docs/implementation.md) (Korean).
+The optimization history and measurements are in the [implementation notes](docs/implementation.md).
 
 ## Tests and benchmarks
 
@@ -191,7 +191,7 @@ cd swift && swift build -c release
 ```
 
 - After changing `metal/kernels.metal`, regenerate Swift's `Shaders.swift` with `scripts/gen_shaders.sh` (C++ embeds the source at build time).
-- Debug environment variables (`FQ_PROF`, `FQ_TIMING`, `FQ_GEMM_TC=0` and others that turn individual optimized paths off) are listed in the [implementation notes](docs/implementation.md#디코드-최적화-metal).
+- Debug environment variables (`FQ_PROF`, `FQ_TIMING`, `FQ_GEMM_TC=0` and others that turn individual optimized paths off) are listed in the [implementation notes](docs/implementation.md#debug-environment-variables).
 
 ## Project layout
 
@@ -212,7 +212,7 @@ tests/              regression tests
 bench/              tool-calling bench
 ref/                NumPy reference (qwen4_ref.py), test-checkpoint generator and configs
 scripts/            model download, shader generation, misaligned-checkpoint helper
-docs/               implementation notes (Korean)
+docs/               implementation notes
 ```
 
 ## Limitations

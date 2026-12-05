@@ -1,60 +1,68 @@
-# FastQwen 구현 노트
+# FastQwen implementation notes
 
-README가 사용법을 다룬다면, 이 문서는 엔진 내부 설계, 최적화 과정, 측정 기록과 검증 방법을 모아 둔 것이다.
-숫자는 모두 M5 Pro (GPU 20코어, 64 GB, 메모리 대역폭 약 295 GB/s)에서 측정했다.
+The README covers usage; this document collects the engine's internal design, the optimization history, measurements
+and how it was validated. All numbers were measured on an M5 Pro (20-core GPU, 64 GB, ~295 GB/s memory bandwidth).
 
-## 엔진 구성
+## Engines
 
-| 엔진 | 위치 | 연산 장치 |
+| Engine | Location | Compute |
 |---|---|---|
-| `fastqwen` / `fastqwen-cpp` | `cpp/` | 기본 **Metal GPU** (Objective-C++) / 개발용 `--backend cpu`: NEON FP8 + Accelerate(SME2) + 18코어 스레드풀 |
-| `fastqwen-swift` | `swift/` | **Metal GPU** (같은 커널, Metal 3.1로 컴파일 → 텐서 연산 GEMM 없음) |
+| `fastqwen` / `fastqwen-cpp` | `cpp/` | **Metal GPU** by default (Objective-C++) / for development `--backend cpu`: NEON FP8 + Accelerate (SME2) + an 18-core thread pool |
+| `fastqwen-swift` | `swift/` | **Metal GPU** (same kernels, compiled as Metal 3.1 → no tensor-op GEMM) |
 
-Metal 커널은 하나의 소스 `metal/kernels.metal`을 두 엔진이 공유한다.
-C++은 CMake가 문자열로 임베드하고, Swift는 `scripts/gen_shaders.sh`로 `Shaders.swift`를 재생성한다(커널 수정 후 실행).
+Both engines share one Metal kernel source, `metal/kernels.metal`. C++ embeds it as a string at build time (CMake);
+Swift regenerates `Shaders.swift` with `scripts/gen_shaders.sh` (run it after changing the kernels).
 
-## 서빙 동작
-서빙 동작:
-- 단일 시퀀스 엔진: 요청은 순서대로 하나씩 처리 (대기 요청 수는 `/health` 의 `requests_waiting`). 클라이언트가 끊으면 생성 중단.
-- **프리픽스 캐시**: 아래 "프롬프트 캐시 구현" 참고.
-- 짧은 청크(≤64 토큰)는 GPU 라우팅 배치 MoE 커널로 처리 → 짧은 프롬프트 처리 33토큰 73→132 tok/s, 64토큰 119→186 tok/s.
+## Serving
 
+- Single-sequence engine: requests are processed one at a time, in order (the number waiting is `requests_waiting` in
+  `/health`). Generation stops when the client disconnects.
+- Prefix cache: see [Prompt cache implementation](#prompt-cache-implementation).
+- Short chunks (≤ 64 tokens) go through the GPU-routed batched MoE kernels → short prompts: 33 tokens 73 → 132 tok/s,
+  64 tokens 119 → 186 tok/s.
 
-## 프롬프트 캐시 구현
+## Prompt cache implementation
 
-DeltaNet 30층의 재귀 상태(S, conv)와 PLE conv 상태는 되감을 수 없다. 그래서 이전 위치로 돌아가는 유일한 방법은 그 위치에서 찍어 둔
-스냅샷이다(약 68 MB). 어텐션 K/V와 QSA 인덱서 캐시는 위치 인덱스라 복사가 필요 없고, 그 위치 앞의 캐시 내용이 바뀌지 않았다면 그대로 쓸 수 있다.
+The recurrent states of the 30 DeltaNet layers (S, conv) and the PLE conv state cannot be rewound, so the only way back
+to an earlier position is a snapshot taken there (~68 MB). The attention K/V and QSA indexer caches are indexed by
+position and need no copy: they stay usable as long as the cache contents before that position are unchanged.
 
-- **스냅샷 슬롯** (`Engine::save_snapshot(slot)` / `restore_snapshot(slot)`, `--cache-slots`, 기본 6): 프리필 중
-  (a) 프롬프트 끝, (b) 마지막 메시지가 시작하는 위치(뒤에서 두 번째 `<|im_start|>`, 이 지점에서 청크를 한 번 더 끊는다),
-  (c) 긴 프롬프트에서 8192 토큰마다 저장한다. 슬롯이 차면 가장 오래 안 쓴 것부터 버린다.
-  스냅샷은 항상 그 레인에 캐시된 토큰의 접두사로 유지되며, 새 프롬프트가 그 레인의 접두사를 덮어쓰기 직전에 맞지 않는 스냅샷을 버린다.
-- **재사용 선택** (`Generator::prefill`): 현재 캐시(직전 프롬프트+생성 토큰)를 그대로 연장하는 경우와, 프롬프트의 접두사인 스냅샷 중 가장 긴 것을 고른다.
-  프롬프트 끝 스냅샷은 마지막 로짓도 저장하므로 같은 프롬프트를 다시 보내면 forward 없이 바로 생성한다.
-- **캐시 레인** (`Engine::set_lane`, `--cache-lanes`, 기본 2): 어텐션 캐시를 레인 수만큼 영역으로 나눈다(커널에는 버퍼 오프셋만 다르게 바인딩).
-  어떤 레인과도 64토큰 이상 겹치지 않는 프롬프트는 가장 오래 안 쓴 레인으로 간다. 그래서 채팅 UI가 턴 사이에 보내는 제목/태그 생성 요청이
-  대화 캐시를 지우지 않는다. 재귀 상태는 하나라서 레인을 바꿀 때는 그 레인의 스냅샷을 복원한다.
-- **지연 할당 KV**: K/V/인덱서 캐시는 익명 mmap을 `newBufferWithBytesNoCopy`로 감싼다. 0으로 채워진 페이지가 처음 쓸 때 할당되므로
-  레인 × 컨텍스트 전체를 예약해도 실제 메모리는 쓴 위치만큼만 든다. 시작 시 프로세스 footprint가 6.0 GB(1레인, 선할당)에서 4.4 GB(2레인)로 줄었다.
-- 측정 (`tests/server_test.py`, 11k 토큰 대화):
+- **Snapshot slots** (`Engine::save_snapshot(slot)` / `restore_snapshot(slot)`, `--cache-slots`, default 6): during
+  prefill a snapshot is saved (a) at the end of the prompt, (b) where its last message starts (the second-to-last
+  `<|im_start|>`; the chunk is split once more there), and (c) every 8192 tokens in long prompts. When the slots are
+  full, the least recently used one is replaced. A snapshot is always kept a prefix of the tokens cached in its lane;
+  snapshots that no longer match are dropped right before a new prompt overwrites that part of the lane.
+- **Choosing what to reuse** (`Generator::prefill`): either extend the live cache (previous prompt + generated tokens)
+  or restore the longest snapshot that is a prefix of the prompt. End-of-prompt snapshots also keep the last logits,
+  so resending the same prompt starts generating without any forward pass.
+- **Cache lanes** (`Engine::set_lane`, `--cache-lanes`, default 2): the attention caches are split into one region per
+  lane (the kernels are just bound at a different buffer offset). A prompt that shares fewer than 64 tokens with every
+  lane goes to the least recently used lane, so the title / tag requests a chat UI sends between turns do not evict the
+  conversation. There is only one recurrent state, so switching lanes restores a snapshot of that lane.
+- **Lazily committed KV**: the K/V/indexer caches are anonymous mmap regions wrapped with `newBufferWithBytesNoCopy`.
+  Zero-filled pages are only committed when first written, so reserving lanes × full context costs memory only for the
+  positions actually used. The process footprint at startup went from 6.0 GB (1 lane, preallocated) to 4.4 GB (2 lanes).
+- Measured with `tests/server_test.py` (11k-token conversation):
 
-  | 상황 | 이전 (스냅샷 1개, 1레인) | 지금 |
+  | Situation | Before (1 snapshot, 1 lane) | Now |
   |---|---|---|
-  | 후속 턴 | 0.5 s (캐시 11 177) | 0.5 s (캐시 11 177) |
-  | 마지막 메시지 수정 | 11 s (전체 재계산) | 0.7 s (캐시 11 180) |
-  | 같은 요청 재생성 | 0.6 s | 0.6 s (forward 없음) |
-  | 이전 분기로 복귀 | 11 s | 0.5 s |
-  | 짧은 다른 요청 뒤 대화 재개 | 10.8 s (캐시 13) | 0.35 s (캐시 11 198) |
+  | Follow-up turn | 0.5 s (11,177 cached) | 0.5 s (11,177 cached) |
+  | Edit the last message | 11 s (full recompute) | 0.7 s (11,180 cached) |
+  | Regenerate the same request | 0.6 s | 0.6 s (no forward pass) |
+  | Back to an earlier branch | 11 s | 0.5 s |
+  | Resume after a short unrelated request | 10.8 s (13 cached) | 0.35 s (11,198 cached) |
 
-  캐시 경로의 greedy 출력은 캐시 없이 처음 계산할 때와 같다. 전체 재계산은 청크 경계가 달라져 부동소수점 합산 순서가 바뀌므로 드물게 다른 토큰이 나올 수 있다.
+  Greedy output through the cache is identical to computing it the first time. A full recompute uses different chunk
+  boundaries, which changes the floating-point summation order, so it can occasionally pick a different token.
 
-## 툴 호출 벤치 상세
-`bench/toolcall_bench.py`
+## Tool-calling bench details
 
-OpenAI 호환 서버에 대해 **thinking off, 연속 30회 툴 호출** 에이전트 루프를 돌린다 (표준 라이브러리만 사용).
-도시 10곳을 체인으로 순회: `get_weather(city)` → `convert_temperature(value, "C", "F")` → `record_reading(city, temp_f)`,
-각 호출의 인자는 직전 결과에 의존(다음 도시는 날씨 결과의 `next_city`). 끝나면 가장 더운 도시를 답한다.
-모든 호출을 기대 시퀀스(이름+인자)와 비교하고, 모의 툴은 요청대로 실행해 모델이 실수에서 복구할 수 있게 한다.
+`bench/toolcall_bench.py` runs an agent loop of **30 chained tool calls with thinking off** against an
+OpenAI-compatible server (standard library only). It visits 10 cities in a chain:
+`get_weather(city)` → `convert_temperature(value, "C", "F")` → `record_reading(city, temp_f)`; every call's arguments
+depend on the previous result (the next city is the weather result's `next_city`). At the end the model names the
+hottest city. Every call is checked against the expected sequence (name + arguments), and the mock tools execute
+whatever is asked so the model can recover from a mistake.
 
 ```bash
 fastqwen serve -m Qwen4-35B-A3B-FP8 --draft mtp --port 8080
@@ -64,203 +72,244 @@ fastqwen serve -m Qwen4-35B-A3B-FP8 --draft mtp --port 8080
 python3 bench/toolcall_bench.py --url http://127.0.0.1:8080 --runs 3 --temperature 1.0 --out bench_logs/toolcall.json
 ```
 
-옵션: `--cities N` (호출 3N개), `--runs`, `--seed`, `--temperature`, `--max-tokens` (턴당), `--draft-max N` / `--draft-p-min P` (요청별 draft 설정), `-q` (호출별 로그 생략), `--out` (전체 JSON 리포트).
-출력: PASS/FAIL, 정답 호출 수/편차(잘못된 툴·인자·JSON), 턴 지연(mean/p50/max), 프리픽스 캐시 적중률, 프롬프트/생성 tok/s, draft 수락률.
+Options: `--cities N` (3N calls), `--runs`, `--seed`, `--temperature`, `--max-tokens` (per turn), `--draft-max N` /
+`--draft-p-min P` (per-request drafting), `-q` (no per-call log), `--out` (full JSON report).
+Output: PASS/FAIL, correct calls / deviations (wrong tool, arguments, JSON), turn latency (mean / p50 / max),
+prefix-cache hit rate, prompt / generation tok/s, draft acceptance.
 
-결과 (프리필 최적화 이전 측정, 30 호출 + 최종 답 = 31턴, 최종 컨텍스트 약 2.5k 토큰):
+Results (measured before the prefill optimizations; 30 calls + final answer = 31 turns, final context ~2.5k tokens):
 
-| 설정 (temp 0) | 결과 | 총 시간 | 턴 p50 | 생성 tok/s | 토큰/스텝 |
+| Setting (temp 0) | Result | Total | Turn p50 | Gen tok/s | Tokens/step |
 |---|---|---|---|---|---|
-| draft 없음 | 30/30 PASS | 30.3 s | 896 ms | 57.1 | 1 |
+| No drafting | 30/30 PASS | 30.3 s | 896 ms | 57.1 | 1 |
 | MTP, draft-max 1 | 30/30 PASS | 24.0 s | 687 ms | 80.3 | 1.98 |
-| MTP + 룩업, draft-max 2 | 30/30 PASS | 21.7 s | 625 ms | 91.5 | 2.68 |
-| **MTP + 룩업, draft-max 3 (기본)** | 30/30 PASS | **21.2 s** | **588 ms** | **94.5** | 3.23 |
-| MTP + 룩업, draft-max 4 / 6 | 30/30 PASS | 22.6 / 23.6 s | 623 / 673 ms | 88.6 / 79.5 | 3.81 / 4.21 |
-| MTP 연쇄 (p_min 0), draft-max 3 | 30/30 PASS | 27.8 s | 832 ms | 63.0 | 2.61 |
+| MTP + lookup, draft-max 2 | 30/30 PASS | 21.7 s | 625 ms | 91.5 | 2.68 |
+| **MTP + lookup, draft-max 3 (default)** | 30/30 PASS | **21.2 s** | **588 ms** | **94.5** | 3.23 |
+| MTP + lookup, draft-max 4 / 6 | 30/30 PASS | 22.6 / 23.6 s | 623 / 673 ms | 88.6 / 79.5 | 3.81 / 4.21 |
+| MTP chained (p_min 0), draft-max 3 | 30/30 PASS | 27.8 s | 832 ms | 63.0 | 2.61 |
 
-temp 1.0 × 3 seeds (기본 설정): 90/90 PASS, 평균 24.8 s (깊이 1 때 27.5 s), 87.7–92.4 tok/s.
+temp 1.0 × 3 seeds (defaults): 90/90 PASS, 24.8 s on average (27.5 s with depth 1), 87.7–92.4 tok/s.
 
-- greedy 출력은 draft 설정과 무관하게 비트 단위 동일 (1226 토큰, 같은 답) — 무손실 확인.
-- 깊이 1 MTP는 툴 호출에서 수락률 100% (스텝당 2토큰 상한). 그 이상은 MTP 자기 연쇄보다 프롬프트 룩업이 훨씬 정확
-  (툴 호출 포맷, 함수/파라미터 이름, 이전 결과에서 복사되는 값이 반복됨).
-- 턴당 새 프롬프트는 약 22–38 토큰(직전 `<|im_end|>` + 툴 결과)뿐이고 나머지는 캐시. 턴 시간의 약 25–35%가 이 짧은 프리필.
+- Greedy output is bit-identical regardless of the draft settings (1226 tokens, same answer): lossless.
+- Depth-1 MTP accepts 100% of drafts on tool calls (capped at 2 tokens per step). Beyond that, prompt lookup is far
+  more accurate than chaining the MTP head (tool-call formats, function / parameter names and values copied from
+  earlier results repeat).
+- Each turn adds only ~22–38 new prompt tokens (the previous `<|im_end|>` + the tool result); the rest is cached. About
+  25–35% of the turn time is this short prefill.
 
-이후 프리필 최적화(텐서 연산 GEMM 등)와 프롬프트 캐시 개선 뒤 기본 설정 temp 0: 30/30 PASS, 18.9–20.7 s, 프리픽스 캐시 적중 97%.
+After the prefill optimizations (tensor-op GEMM etc.) and the prompt-cache improvements, defaults at temp 0:
+30/30 PASS, 18.9–20.7 s, 97% prefix-cache hits.
 
-## 개발용 실행
+## Development driver
+
 ```bash
-./cpp/build/fastqwen-cpp -m Qwen4-35B-A3B-FP8 -p "한국의 수도는?" --effort off
+./cpp/build/fastqwen-cpp -m Qwen4-35B-A3B-FP8 -p "What is the capital of Korea?" --effort off
 ```
 
 ```bash
-swift/.build/release/fastqwen-swift -m Qwen4-35B-A3B-FP8 -p "한국의 수도는?" --fp8-dense main
+swift/.build/release/fastqwen-swift -m Qwen4-35B-A3B-FP8 -p "What is the capital of Korea?" --fp8-dense main
 ```
 
-주요 옵션 (두 엔진 공통):
-- `--effort off|low|high|xhigh` 추론 강도 (chat template의 system 줄), `--system`, `--raw`
+Main options (both engines):
+- `--effort off|low|high|xhigh` reasoning effort (system line of the chat template), `--system`, `--raw`
 - `--temp 1.0 --top-k 20 --top-p 0.95 --presence 0 --seed N` (`--temp 0` = greedy)
-- `--fp8-dense none|main|all` — BF16 가중치를 128×128 블록 FP8로 로드 시 재양자화
-- `--mtp` MTP 헤드로 추측 디코딩 (Metal, 출력 분포 동일 — greedy 출력은 비트 단위 동일)
-- `--bench N` 디코드 속도 측정, `--test-ids a,b,c --dump f.bin [--prefill]` 로짓 덤프(검증용)
-- `--ctx N` (Metal KV 용량, 기본 16384 — 64k 컨텍스트는 `--ctx 70000` 등), `--chunk N` (프리필 청크, 기본 4096)
-- `-f FILE` 프롬프트를 파일에서, `--prompt-tokens N` 프롬프트 토큰을 N개로 반복/절단 (긴 컨텍스트 벤치), `--report N` N 토큰마다 속도 출력
-- C++: `--backend metal|cpu`, `--threads N`, Swift: `--tokenize FILE`
+- `--fp8-dense none|main|all`: re-quantize BF16 weights to 128×128 block FP8 at load time
+- `--mtp` speculative decoding with the MTP head (Metal; same output distribution, bit-identical greedy output)
+- `--bench N` decode speed, `--test-ids a,b,c --dump f.bin [--prefill]` logit dump (validation)
+- `--ctx N` (Metal KV capacity, default 16384; e.g. `--ctx 70000` for a 64k context), `--chunk N` (prefill chunk, default 4096)
+- `-f FILE` prompt from a file, `--prompt-tokens N` repeat / truncate the prompt to N tokens (long-context benchmarks), `--report N` print speed every N tokens
+- C++: `--backend metal|cpu`, `--threads N`; Swift: `--tokenize FILE`
 
-긴 컨텍스트 벤치 예:
+Long-context benchmark example:
 
 ```bash
 ./cpp/build/fastqwen-cpp -m Qwen4-35B-A3B-FP8 -f some.txt --raw --prompt-tokens 65536 --ctx 70000 --bench 1024 --report 8192 --fp8-dense main
 ```
 
-모델 다운로드: `JOBS=8 ./scripts/download.sh ./Qwen4-35B-A3B-FP8` (curl 재개 가능, 크기 검증).
+## Model architecture summary
 
-## 모델 구조 요약
-40층 (DeltaNet 30 + full attention 10, 매 4번째), hidden 2048, hyper-connection 4 스트림,
-MoE (top-8 + shared expert, FP8 E4M3 128×128 블록 스케일), QSA 인덱서(top-512 그룹 희소 어텐션),
-층 1의 PLE(n-gram 해시 임베딩), vocab 248 320.
+40 layers (30 DeltaNet + 10 full attention, every 4th), hidden 2048, 4 hyper-connection streams,
+MoE (top-8 + shared expert, FP8 E4M3 with 128×128 block scales), QSA indexer (top-512 grouped sparse attention),
+PLE (n-gram hash embeddings) in layer 1, vocabulary 248,320.
 
-## 속도를 위한 설계
-**하드웨어 특성**
-- 디코드는 메모리 대역폭 한계 → 가중치는 mmap 그대로(복사 0), Metal은 `bytesNoCopy` 버퍼로 통합 메모리 공유.
-- GPU GEMV: 행당 simdgroup 1개, uint4(16 B) 벡터 로드, 최대 T=4 토큰 동시 → lm_head에서 ~294 GB/s (피크 근접).
-- 프리필: GPU는 Metal 4 텐서 연산(`matmul2d`, M5 GPU 코어의 Neural Accelerator)으로 GEMM을 돌린다(`gemm_tc`).
-  타일은 32×64, K 64씩. 입력을 half로 threadgroup 메모리에 올리고 누산은 float로 한다.
-  같은 크기 GEMM에서 이전 `simdgroup_matrix` float 커널은 4.2 TFLOPS, 텐서 연산은 약 12 TFLOPS가 나온다.
-  Metal 4를 못 쓰거나 R % 32 ≠ 0 / K % 8 ≠ 0이면 이전 `gemm_w`로 돌아가고, `FQ_GEMM_TC=0`으로 끌 수 있다.
-  CPU는 FP8→f32 슬랩 디퀀트 후 Accelerate sgemm (SME2 사용).
-  - MoE 프리필은 그룹 디스패치 3개로 처리한다(`moe_gu_tc` → `moe_dn_tc` → `moe_combine`, `FQ_MOE_GROUPED=0`이면 끔).
-    청크 전체 토큰을 전문가 순으로 정렬해, 한 타일(≤ 32행, 한 전문가)씩 gate/up/SiLU를 한 커널, down을 한 커널로 돌린다.
-    결과는 토큰별 슬롯 순서대로 더해서 결정성을 유지한다. 중간 버퍼는 MoE 단계에서 쓰지 않는 PLE scratch를 재사용하므로 추가 메모리가 없다.
-    down 출력이 그 안에 다 들어가지 않으면 down을 여러 번에 나눠 돌린다(4096 청크에서 2회).
-    이전 방식은 전문가마다 dispatch 6개, 층당 약 1500개였다.
-  - DeltaNet 재귀는 프리필에서 16토큰 청크 형식(`dn_chunk16`, `FQ_DN_CHUNK=0`이면 이전 순차 커널)으로 돈다.
-    청크 안에서는 상태 S와의 곱을 `simdgroup_matrix`(float)로 하고, (I + A)⁻¹ 삼각 시스템은 lane별 전진 대입으로 푼다.
-    S는 레지스터에 두고, 헤드당 열을 4블록으로 나눠 스레드그룹 128개로 돈다. gated RMSNorm은 `dn_norm_gate`로 분리했다.
-    순차 커널과 오차 수준이 같다(tiny 6.8e-5). 재귀 비용은 0.096 → 0.062 ms/token.
-    k/q는 qkv 버퍼에서 바로 읽고 정규화는 곱 결과에 곱한다(`dn_chunk16`). 32토큰 청크는 청크 수가 절반이지만
-    lane별 삼각 풀이와 Gram 행렬이 L²로 커져 더 느리다(DeltaNet 0.256 → 0.343 ms/token, 8k 1110 → 1013 tok/s).
-  - GQA 어텐션 프리필은 `attn_gqa_mma`가 맡는다(`FQ_ATTN_MMA=0`이면 끔). 스레드그룹 하나가 kv 헤드를 공유하는 query 헤드 8개를 한 번에 처리한다.
-    키 32개 블록마다 Q·Kᵀ(float q × half k)와 P·V를 8×8 행렬곱으로 계산하고, softmax는 블록 단위 online 방식이다.
-    이전 커널은 키마다 `simd_sum`과 `exp`를 했다. 어텐션 커널 비용은 0.28 → 0.09 ms/token.
-  - 측정 (`--fp8-dense main`, 메모리 여유 있는 상태):
+## Design for speed
 
-    | 프롬프트 | 시작 (simdgroup float) | + 텐서 연산 GEMM | + 그룹 MoE | + 청크 DeltaNet + 행렬 어텐션 |
+**Hardware**
+- Decode is memory-bandwidth bound → weights are used straight from mmap (zero copies), shared with Metal through
+  `bytesNoCopy` buffers in unified memory.
+- GPU GEMV: one simdgroup per row, uint4 (16 B) vector loads, up to T = 4 tokens at once → ~294 GB/s on lm_head (near peak).
+- Prefill: the GPU runs GEMMs with Metal 4 tensor ops (`matmul2d`, the Neural Accelerators in the M5 GPU cores; `gemm_tc`).
+  Tiles are 32×64 with K steps of 64; inputs are staged in threadgroup memory as half, accumulation is float.
+  On the same GEMM sizes the previous `simdgroup_matrix` float kernel reaches 4.2 TFLOPS, the tensor ops ~12 TFLOPS.
+  Without Metal 4, or when R % 32 ≠ 0 / K % 8 ≠ 0, it falls back to `gemm_w`; `FQ_GEMM_TC=0` turns it off.
+  The CPU backend dequantizes FP8 → f32 slabs and calls Accelerate sgemm (uses SME2).
+  - MoE prefill takes three grouped dispatches (`moe_gu_tc` → `moe_dn_tc` → `moe_combine`; `FQ_MOE_GROUPED=0` turns it off).
+    All tokens of the chunk are sorted by expert; per tile (≤ 32 rows, one expert) one kernel does gate/up/SiLU and one
+    does down. Results are summed in each token's slot order, keeping it deterministic. The intermediate buffers reuse
+    the PLE scratch (idle during the MoE stage), so there is no extra memory. When the down output does not fit, down
+    runs in several passes (2 for a 4096-token chunk). The previous approach issued 6 dispatches per expert, ~1500 per layer.
+  - The DeltaNet recurrence runs in a 16-token chunked form during prefill (`dn_chunk16`; `FQ_DN_CHUNK=0` → the
+    previous sequential kernel). Within a chunk, products with the state S use `simdgroup_matrix` (float), and the
+    (I + A)⁻¹ triangular system is solved by per-lane forward substitution. S stays in registers; each head's columns
+    are split into 4 blocks, 128 threadgroups in total. The gated RMSNorm is a separate kernel (`dn_norm_gate`).
+    Same error level as the sequential kernel (tiny 6.8e-5); the recurrence went from 0.096 to 0.062 ms/token.
+    k/q are read straight from the qkv buffer and their normalization is applied to the products. 32-token chunks
+    halve the number of chunks, but the per-lane triangular solve and the Gram matrices grow with L², so they are
+    slower (DeltaNet 0.256 → 0.343 ms/token, 8k 1110 → 1013 tok/s).
+  - GQA attention prefill uses `attn_gqa_mma` (`FQ_ATTN_MMA=0` turns it off). One threadgroup handles the 8 query
+    heads sharing a kv head. For every block of 32 keys, Q·Kᵀ (float q × half k) and P·V are 8×8 matrix products;
+    softmax is online per block. The previous kernel did a `simd_sum` and an `exp` per key. Attention kernels went
+    from 0.28 to 0.09 ms/token.
+  - Measured (`--fp8-dense main`, with free memory):
+
+    | Prompt | Start (simdgroup float) | + tensor-op GEMM | + grouped MoE | + chunked DeltaNet + matrix attention |
     |---|---|---|---|---|
-    | 8k | 407 tok/s | 715 | 898 | **1 097 tok/s** |
-    | 32k | 413 tok/s | 617 | 763–837 | **1 077 tok/s** |
+    | 8k | 407 tok/s | 715 | 898 | **1,097 tok/s** |
+    | 32k | 413 tok/s | 617 | 763–837 | **1,077 tok/s** |
 
-    8k에서 토큰당 0.91 ms: MoE 0.33 / DeltaNet 0.26 (프로젝션 0.20 + 재귀 0.06) / Attention 0.15 / HC 0.15
-    (`FQ_PROF=prefill`로 구간별 실제 경과 시간 측정, `FQ_ATTN_SKIP=1|2|4`로 QSA 점수 / 선택 / 어텐션을 건너뛰어 시간 측정).
-    툴 호출 벤치(temperature 0)는 30/30, 18.9 s(이전 21.2 s).
-  - 정밀도: half 입력 때문에 로짓이 float GEMM과 조금 다르다. 다만 그 차이(KL 5e-3)는 같은 float 경로끼리의 프리필↔디코드 차이(KL 3.7e-3)와 같은 수준이다.
-    640토큰 퍼플렉시티는 float GEMM 4.470, 텐서 연산 4.387, BF16 원본 4.420. tiny 레퍼런스는 모두 argmax 100%이고,
-    tiny2 FP8-main에서는 라우팅 근소 동점 1건이 뒤집혀 이후 위치에 7e-2 차이가 생긴다.
-- 디코드 1토큰 = Metal 명령 버퍼 1개 (MoE 라우팅까지 GPU에서, CPU 동기화 없음). 인코딩 0.16 ms.
-- CPU: 16 KB 페이지 정렬 mmap, 스핀 스레드풀(성능/효율 코어 18개), NEON 다중 토큰 내적.
+    0.91 ms per token at 8k: MoE 0.33 / DeltaNet 0.26 (projections 0.20 + recurrence 0.06) / attention 0.15 / HC 0.15
+    (wall time per stage from `FQ_PROF=prefill`; `FQ_ATTN_SKIP=1|2|4` skips QSA scoring / selection / attention to
+    time them). Tool-calling bench (temperature 0): 30/30, 18.9 s (previously 21.2 s).
+  - Precision: the half inputs make the logits differ slightly from the float GEMM, but the difference (KL 5e-3) is the
+    same size as prefill vs decode within the float path (KL 3.7e-3). 640-token perplexity: float GEMM 4.470, tensor
+    ops 4.387, original BF16 4.420. All tiny references agree on argmax 100%; in tiny2 FP8-main one near-tie in
+    routing flips and later positions differ by 7e-2.
+- One decoded token = one Metal command buffer (MoE routing included, on the GPU; no CPU synchronization). Encoding takes 0.16 ms.
+- CPU: 16 KB page-aligned mmap, spinning thread pool (18 performance / efficiency cores), NEON multi-token dot products.
 
-**모델 특성**
-- A3B MoE: 활성 전문가 8개만 읽음. 디코드는 gate+up+SiLU를 한 커널로 융합, down은 8개 전문가 가중합을 한 커널에서.
-- DeltaNet: 상태 128×128을 레지스터/스레드그룹에서 갱신 (재귀를 한 패스로), conv 상태 롤링.
-- QSA: 4토큰 그룹 압축 키 + 이진탐색 임계값으로 top-512 선택 → 긴 문맥에서 어텐션 비용 고정.
-- Hyper-connection mix/inject, RMSNorm 등은 융합 커널.
+**Model**
+- A3B MoE: only the 8 active experts are read. Decode fuses gate + up + SiLU into one kernel; down computes the weighted
+  sum of the 8 experts in one kernel.
+- DeltaNet: the 128×128 state is updated in registers / threadgroup memory (the recurrence in one pass), rolling conv state.
+- QSA: compressed keys per 4-token group + a threshold search select the top 512 → attention cost stays fixed at long context.
+- Hyper-connection mix / inject, RMSNorm etc. are fused kernels.
 
-**n-gram 테이블 SSD 스트리밍** (PLE, 17.9 GB, CPU에서 mmap으로 읽음)
-- 테이블 전체를 메모리에 올리지 않는다. 읽힌 페이지만 파일 캐시에 올라오고, 메모리가 부족하면 OS가 다시 비운다.
-- 토큰당 16곳을 무작위로 읽는다(곳당 128 B). 메모리에 없는 페이지를 한 스레드에서 차례로 기다리면 SSD 왕복 시간이 그대로 쌓인다.
-  그래서 I/O 스레드 32개(`iopool.h`)가 행을 동시에 읽는다. 생성 단계에서는 mincore로 해당 페이지가 메모리에 있는지 먼저 확인하고, 모두 있으면 호출한 스레드에서 바로 읽는다.
-- 프리필에서는 GPU가 청크 i를 처리하는 동안 청크 i+1에 필요한 행을 백그라운드에서 미리 읽어 둔다(`Engine::prefetch`).
-- 측정 (32k 프롬프트, 실행마다 처음 보는 무작위 단어 텍스트 → 콜드, `FQ_PLE_STAT=1`):
+**Streaming the n-gram table from SSD** (PLE, 17.9 GB, read by the CPU through mmap)
+- The table is never loaded as a whole. Only the pages read enter the file cache, and the OS evicts them again under
+  memory pressure.
+- Each token reads 16 random locations (128 B each). Waiting for missing pages one after another on a single thread
+  adds up the SSD round trips, so 32 I/O threads (`iopool.h`) read the rows concurrently. During generation, mincore
+  first checks whether the pages are in memory; if they all are, the calling thread reads them directly.
+- During prefill, the rows needed by chunk i+1 are read in the background while the GPU processes chunk i (`Engine::prefetch`).
+- Measured (32k prompt, unseen random-word text on every run → cold, `FQ_PLE_STAT=1`):
 
-  | n-gram 읽기 | 프리필 | n-gram 대기 | major fault |
+  | n-gram reads | Prefill | n-gram wait | Major faults |
   |---|---|---|---|
-  | 순차 (이전 방식, `FQ_PLE_IO=0 FQ_NO_PREFETCH=1`) | 195.2 tok/s (168 s) | 88.3 s | 351 506 |
-  | 병렬 32 | 347.2 tok/s (94 s) | 15.0 s | 338 130 |
-  | 병렬 + 다음 청크 미리 읽기 (기본) | 412.6 tok/s (79 s) | 3.1 s | 46 170 |
-  | 같은 텍스트 재실행 (웜) | 415.9 tok/s (79 s) | 3.6 s | 54 317 |
+  | Sequential (old, `FQ_PLE_IO=0 FQ_NO_PREFETCH=1`) | 195.2 tok/s (168 s) | 88.3 s | 351,506 |
+  | 32 parallel | 347.2 tok/s (94 s) | 15.0 s | 338,130 |
+  | Parallel + prefetch of the next chunk (default) | 412.6 tok/s (79 s) | 3.1 s | 46,170 |
+  | Same text again (warm) | 415.9 tok/s (79 s) | 3.6 s | 54,317 |
 
-  콜드에서도 웜과 거의 같은 속도. greedy 출력은 순차 방식과 동일하다. `FQ_PLE_IO=N`으로 I/O 스레드 수를 바꿀 수 있다(0 = 순차).
+  Cold is almost as fast as warm, and the greedy output matches the sequential version. `FQ_PLE_IO=N` sets the number
+  of I/O threads (0 = sequential).
 
 **FP8**
-- E4M3 → fp16 비트 트릭: `h = (b&0x7F)<<7 | (b&0x80)<<8` 은 정확히 `값·2⁻⁸` (서브노멀 포함). 2⁸은 블록 스케일에 접어 넣음 → 디퀀트가 시프트 2번 + 곱 1번.
-- `--fp8-dense main|all`: 원본의 BF16 프로젝션(어텐션/DeltaNet/shared expert 등)을 블록 FP8로 재양자화(amax/448, RNE).
-  토큰당 읽는 바이트 ~5.6 GB → ~3.3 GB. GPU 양자화기는 CPU와 비트 단위 동일 (safe math 컴파일).
+- E4M3 → fp16 bit trick: `h = (b&0x7F)<<7 | (b&0x80)<<8` is exactly `value·2⁻⁸` (subnormals included). The 2⁸ is folded
+  into the block scale → dequantization is two shifts and one multiply.
+- `--fp8-dense main|all`: the checkpoint's BF16 projections (attention / DeltaNet / shared expert etc.) are
+  re-quantized to block FP8 (amax/448, round to nearest even). Bytes read per token: ~5.6 GB → ~3.3 GB. The GPU
+  quantizer is bit-identical to the CPU one (compiled with safe math).
 
-## MTP 추측 디코딩 (`--mtp`)
-체크포인트의 `mtp.*` 헤드(0.9 GB: fc_embedding/fc_hidden + full-attention MoE 층 1개 + 자체 hyper-connection mixer)를
-초안 모델로 사용. 참조 구현이 없어 구조는 가중치 형태로 추론했고, 검증은 본 모델이 하므로 출력은 항상 손실 없음.
-- MTP 입력 (위치 i): 본 모델 최종 4-스트림 H_i (스트림별 RMSNorm, (1+w)) → `fc_hidden`, 다음 토큰 x_{i+1} 임베딩 (RMSNorm) → `fc_embedding`, 합 → MTP 층 → mixer → 공유 lm_head ⇒ x_{i+2} 예측.
-  (1+w) 대신 w 를 쓰면 정확도 0% — 정규화 규약 확인됨. MTP 층은 자체 KV/인덱서 캐시를 가짐.
-- 루프 (depth 1): 초안 d 생성 → 본 모델이 [c, d] 를 한 번에 (T=2) 처리 → 본 모델의 샘플 s1 == d 면 수락(+보너스 토큰 s2), 아니면 롤백.
-  수락 판정은 본 모델이 그 위치에서 뽑은 토큰과의 일치 → 샘플링 분포도 정확히 보존.
-- 롤백: DeltaNet 상태·conv 상태·PLE conv 상태를 커널 안에서 첫 토큰 직후 체크포인트(`dn_recurrent_reg`/`dn_conv`/`ple_conv`), 거절 시 버퍼 스왑만. KV/인덱서는 위치 기반이라 덮어쓰기로 자동 복구.
-- T=2..4 를 위한 GPU 경로: 다중 토큰 `router_topk`/`moe_gate_up`/`moe_down`, 다중 토큰 융합 hyper-connection (`hc_down`/`hc_up_mix` grid y = 토큰) → 검증 forward 도 CPU 동기화 없음.
-- 검증: 실제 모델 3개 프롬프트(영어/한국어/코드)에서 `--mtp` 유무의 greedy 256 토큰이 **완전히 동일** (C++/Swift 모두, Swift == C++).
-  tiny 모델에서 오라클 초안(100% 수락)·섞인 수락/거절·작은 청크 프리필로 롤백 경로 검증. `FQ_MTP_EVAL=1` 은 teacher-forced 초안 정확도 출력.
+## MTP speculative decoding (`--mtp`)
 
-| 실제 모델, greedy 256 토큰 | 기본 | `--mtp` | 수락률 | 토큰/스텝 |
+The checkpoint's `mtp.*` head (0.9 GB: fc_embedding / fc_hidden + one full-attention MoE layer + its own
+hyper-connection mixer) is the draft model. There is no reference implementation, so the structure was inferred from
+the weight shapes; the main model verifies every draft, so the output is always lossless.
+- MTP input (position i): the main model's final 4-stream H_i (per-stream RMSNorm, (1+w)) → `fc_hidden`, plus the
+  embedding of the next token x_{i+1} (RMSNorm) → `fc_embedding`, summed → MTP layer → mixer → shared lm_head ⇒
+  predicts x_{i+2}. Using w instead of (1+w) gives 0% accuracy, which confirmed the normalization convention. The MTP
+  layer has its own KV / indexer caches.
+- Loop (depth 1): draft d → the main model processes [c, d] at once (T = 2) → if the main model's sample s1 == d the
+  draft is accepted (+ bonus token s2), otherwise rolled back. Acceptance compares against the token the main model
+  sampled at that position, so the sampling distribution is preserved exactly.
+- Rollback: the DeltaNet, conv and PLE conv states are checkpointed inside the kernels right after the first token
+  (`dn_recurrent_reg` / `dn_conv` / `ple_conv`); a rejection only swaps buffers. KV / indexer caches are positional
+  and recover by being overwritten.
+- GPU paths for T = 2..4: multi-token `router_topk` / `moe_gate_up` / `moe_down` and multi-token fused hyper-connections
+  (`hc_down` / `hc_up_mix`, grid y = token) → the verify forward needs no CPU synchronization either.
+- Validation: on the real model, greedy 256 tokens with and without `--mtp` are **identical** for 3 prompts
+  (English / Korean / code), in both C++ and Swift (Swift == C++). Rollback paths were checked on tiny models with
+  oracle drafts (100% acceptance), mixed accept / reject and small prefill chunks. `FQ_MTP_EVAL=1` prints
+  teacher-forced draft accuracy.
+
+| Real model, greedy 256 tokens | Plain | `--mtp` | Acceptance | Tokens/step |
 |---|---|---|---|---|
 | C++ `--fp8-dense main` | 59.7 tok/s | **76.0 tok/s** | 79.6% | 1.80 |
 | C++ `--fp8-dense all` | 61.7 tok/s | **78.6 tok/s** | 80.9% | 1.82 |
 | Swift `--fp8-dense main` | 59.3 tok/s | **75.0 tok/s** | 79.6% | 1.80 |
 
-프롬프트에 따라 수락률 74–96% (코드가 가장 높음). temp 1.0 샘플링에서는 ~51%.
-스텝 비용: 초안 2.8 ms + 검증(T=2) ~21 ms (1토큰 forward 16.6 ms; 두 번째 토큰의 전문가 8개 추가 읽기가 대부분).
+Acceptance is 74–96% depending on the prompt (highest for code), ~51% when sampling at temp 1.0.
+Step cost: draft 2.8 ms + verify (T = 2) ~21 ms (a 1-token forward is 16.6 ms; most of the rest is reading the second
+token's 8 experts).
 
-### 다단계 draft (`--draft-max`, 기본 3)
+### Multi-token drafts (`--draft-max`, default 3)
 
-- 검증 패스가 매 스텝 이후의 재귀 상태(DeltaNet S·conv, PLE conv)를 체크포인트로 남긴다 (`dn_conv`/`dn_recurrent_reg`/`ple_conv`
-  가 스텝 ck..T-2 마다 기록). k개 중 a개만 수락되면 체크포인트 a를 다음 GPU 패스 시작에 GPU 복사로 복원 (CPU 동기화 없음).
-  모든 T(2..7), 모든 수락 개수에서 롤백 후 로짓이 단일 디코드와 비트 단위 동일함을 확인.
-- draft 1 = MTP 헤드, draft 2..k = 프롬프트 룩업: 캐시된 토큰 + (cur, d1) 의 마지막 4/3/2-gram 과 일치하는 가장 최근 위치의 뒤를 제안.
-- MTP 자기 연쇄(출력 hc 상태를 다음 행의 hidden 으로)도 구현 (`--draft-p-min > 0`): teacher-forced 정확도 d1 85%, d2|d1 45–53%,
-  d3|d1d2 27–32% 로 검증 비용(행당 약 4 ms)을 넘지 못해 기본은 룩업.
-- **비트 동일성 수정**: 어텐션 flash-decoding 분할 수가 청크 전체(pos0+T)로 정해져 검증 청크 안의 행이 단일 디코드와 다른 합산
-  순서를 쓸 수 있었다 (64의 배수 경계 근처에서 greedy 토큰이 드물게 바뀜). 이제 각 행이 자기 키 개수로 분할 수를 정한다
-  (`split_count`, 남는 분할은 빈 partial). 검증 청크 ≤ 7 토큰은 모든 경로가 토큰별 커널(GEMV, 융합 HC ≤ 8, 배치 MoE)이라
-  단일 디코드와 비트 단위 동일.
-- 일반 채팅 (4 프롬프트, greedy): 없음 57.9 / 깊이1 76.9 / 깊이2 78.7 / 깊이3 77.4 / 깊이4 73.4 tok/s — 출력 전부 동일.
+- The verify pass checkpoints the recurrent states (DeltaNet S and conv, PLE conv) after every step (`dn_conv` /
+  `dn_recurrent_reg` / `ple_conv` record steps ck..T-2). If only a of k drafts are accepted, checkpoint a is restored
+  by a GPU copy at the start of the next GPU pass (no CPU synchronization). For every T (2..7) and every acceptance
+  count, the logits after rollback are bit-identical to single-token decoding.
+- Draft 1 = MTP head, drafts 2..k = prompt lookup: the continuation after the most recent earlier occurrence of the last
+  4/3/2-gram of the cached tokens + (cur, d1).
+- Chaining the MTP head on its own output (its output hc state as the next row's hidden) is implemented too
+  (`--draft-p-min > 0`), but with teacher-forced accuracy of d1 85%, d2|d1 45–53%, d3|d1d2 27–32% it does not pay for
+  the verify cost (~4 ms per row), so lookup is the default.
+- **Bit-exactness fix**: the flash-decoding split count of the attention was derived from the whole chunk (pos0 + T),
+  so a row inside a verify chunk could use a different summation order than single-token decoding (greedy tokens
+  occasionally changed near multiples of 64). Now each row derives its split count from its own number of keys
+  (`split_count`; unused splits write empty partials). Verify chunks ≤ 7 tokens use per-token kernels on every path
+  (GEMV, fused HC ≤ 8, batched MoE), bit-identical to single-token decoding.
+- General chat (4 prompts, greedy): none 57.9 / depth 1 76.9 / depth 2 78.7 / depth 3 77.4 / depth 4 73.4 tok/s, all outputs identical.
 
-## 검증
-- `ref/qwen4_ref.py`: NumPy 전체 시퀀스 레퍼런스 (`FP8_DENSE=main|all` 로 FP8 재양자화 에뮬레이션).
-- `ref/make_tiny.py`: 같은 레이아웃의 작은 랜덤 체크포인트 (`ref/tiny`; `ref/tiny2` = head dim 128·shared=routed inter 로 융합 경로 검증; 실제 차원 4층 `ref/bench4`).
-- `ref/tiny3` = head_dim 256·GQA 8 (실제 어텐션 형태), `scripts/misalign.py` 로 실제 체크포인트처럼 8바이트 어긋난 사본(`tiny2m`, `tiny3m`) 생성해 검증.
-- 65 536 위치 긴 컨텍스트: Metal(C++/Swift) vs CPU 엔진 — 중앙값 상대오차 2.6e-6, argmax 100% (QSA top-k 근소 동점 4건만 국소 차이).
-- 실제 모델: C++ Metal / Swift / C++ CPU 로짓 상대오차 ≤ 3.2e-5, argmax 100%.
-- 결정성: 같은 입력은 매 실행 비트 단위 동일 (`--fp8-dense main/all` 에서 재양자화 버퍼를 `useResources` 로 상주시키도록 수정 —
-  전문가 포인터 테이블로만 접근되는 shared expert 가중치가 비상주라 긴 디코드에서 비결정적이던 버그). 95 토큰 디코드에서 CPU 엔진과 비교:
-  융합 경로 끔(`FQ_NOFUSE`) 시 max rel 5.9e-5, 융합 경로는 한 위치의 라우팅 근소 동점이 뒤집혀 이후 위치 차이(argmax 98.9%) — 수치 잡음 수준.
-- `ref/compare.py ref.npy engine.bin`: 120 토큰에서 두 엔진 모두 디코드/청크 프리필/FP8-dense 전부 max rel ≈ 2e-4, argmax 100% 일치.
-- 토크나이저: tiktoken과 3개 파일(3 493 토큰 포함) 완전 일치.
+## Validation
 
-## 벤치마크 (ref/bench4: 실제 차원, 4층)
+- `ref/qwen4_ref.py`: full-sequence NumPy reference (`FP8_DENSE=main|all` emulates the FP8 re-quantization).
+- `ref/make_tiny.py`: small random checkpoints with the same layout (`ref/tiny`; `ref/tiny2` = head dim 128 and
+  shared = routed intermediate size, to exercise the fused paths; `ref/bench4` = real dimensions, 4 layers).
+- `ref/tiny3` = head_dim 256, GQA 8 (the real attention shape). `scripts/misalign.py` makes copies whose tensors are
+  only 8-byte aligned like the released checkpoint (`tiny2m`, `tiny3m`).
+- 65,536-position long context: Metal (C++ / Swift) vs the CPU engine, median relative error 2.6e-6, argmax 100%
+  (local differences only at 4 near-ties in the QSA top-k).
+- Real model: C++ Metal / Swift / C++ CPU logits agree to relative error ≤ 3.2e-5, argmax 100%.
+- Determinism: the same input gives bit-identical output on every run. (Fixed by making the re-quantized buffers of
+  `--fp8-dense main/all` resident with `useResources`: the shared-expert weights, reached only through the expert
+  pointer table, were not resident and made long decodes nondeterministic.) Compared with the CPU engine over a
+  95-token decode: max rel 5.9e-5 with the fused paths off (`FQ_NOFUSE`); with them on, a near-tie in routing flips at
+  one position and later positions differ (argmax 98.9%), at the level of numerical noise.
+- `ref/compare.py ref.npy engine.bin`: over 120 tokens both engines reach max rel ≈ 2e-4 and argmax 100% for decode,
+  chunked prefill and FP8-dense.
+- Tokenizer: identical to tiktoken on 3 files (including one of 3,493 tokens).
 
-초기 개발 단계의 측정이다. 현재 프리필 수치는 위 "속도를 위한 설계"의 표를 본다.
+## Benchmarks (ref/bench4: real dimensions, 4 layers)
 
-| 디코드 tok/s | BF16 원본 | `--fp8-dense main` | `--fp8-dense all` |
+These were measured early in development. For current prefill numbers see the table in [Design for speed](#design-for-speed).
+
+| Decode tok/s | Original BF16 | `--fp8-dense main` | `--fp8-dense all` |
 |---|---|---|---|
-| C++ Metal (기본) | 167 | 270 | 280 |
+| C++ Metal (default) | 167 | 270 | 280 |
 | Swift Metal | 164 | 262 | 270 |
 | C++ CPU (`--backend cpu`) | 115 | 144 | 147 |
 
-프리필 (~400 토큰): Metal ≈ 1150 tok/s (BF16) / 1450 tok/s (FP8), CPU ≈ 860–890 tok/s.
+Prefill (~400 tokens): Metal ≈ 1150 tok/s (BF16) / 1450 tok/s (FP8), CPU ≈ 860–890 tok/s.
 
-40층 디코드 GPU 시간 (`FQ_BENCH_LAYERS=40`, 층당): BF16 455 µs, main 335 µs, all 305 µs.
-→ 실제 40층 모델 추정 ≈ 13.4 ms + lm_head 1.7 ms ≈ **66 tok/s (main) / 72 tok/s (all)**.
+40-layer decode GPU time (`FQ_BENCH_LAYERS=40`, per layer): BF16 455 µs, main 335 µs, all 305 µs.
+→ estimate for the real 40-layer model ≈ 13.4 ms + lm_head 1.7 ms ≈ **66 tok/s (main) / 72 tok/s (all)**.
 
-### 실제 모델 디코드 한계
-1토큰 디코드 GPU 시간 15.9 ms (`FQ_TIMING=1`), 토큰당 읽기 ≈ 3.68 GB(dense, main) + 1.0 GB(전문가 8개) ⇒ **≈295 GB/s, 메모리 대역폭 한계**.
-더 빠르려면 읽는 바이트를 줄여야 함 (`--fp8-dense all`, MTP).
+### Decode limit on the real model
 
-### 실제 모델 64k 컨텍스트 (프롬프트 65 536 토큰 + 디코드 1024, 프리필 최적화 이전 측정)
-| | 프리필 | 64k 이후 디코드 |
+GPU time per decoded token 15.9 ms (`FQ_TIMING=1`), bytes read per token ≈ 3.68 GB (dense, main) + 1.0 GB (8 experts)
+⇒ **≈ 295 GB/s: the memory bandwidth limit**. Going faster requires reading fewer bytes (`--fp8-dense all`, MTP).
+
+### Real model, 64k context (65,536-token prompt + 1024 decoded; measured before the prefill optimizations)
+
+| | Prefill | Decode after 64k |
 |---|---|---|
 | C++ `--fp8-dense none` | 371 tok/s (177 s) | 39.9 tok/s |
-| C++ `--fp8-dense main` | 275 tok/s (238 s, 첫 실행 — 외장 디스크 콜드 페이지) | 52.5 tok/s |
+| C++ `--fp8-dense main` | 275 tok/s (238 s, first run: cold pages on an external disk) | 52.5 tok/s |
 | Swift `--fp8-dense main` | 365 tok/s (180 s) | 51.8 tok/s |
 
-64k 토큰 생성 (C++ main, MTP 없음, 36토큰 프롬프트, 8192토큰마다 측정 — 57k에서 중단):
+Generating 64k tokens (C++ main, no MTP, 36-token prompt, measured every 8192 tokens; stopped at 57k):
 
-| 누적 생성 (컨텍스트) | 구간 tok/s | 평균 tok/s |
+| Generated so far (context) | Interval tok/s | Average tok/s |
 |---|---|---|
 | 8k | 43.3 | 43.3 |
 | 16k | 45.2 | 44.2 |
@@ -270,24 +319,48 @@ MoE (top-8 + shared expert, FP8 E4M3 128×128 블록 스케일), QSA 인덱서(t
 | 49k | 57.2 | 51.0 |
 | 57k | 56.8 | 51.8 |
 
-초반 구간이 느린 것은 시스템 부하/발열 영향이며, 컨텍스트가 길어져도 속도는 거의 일정합니다
-(DeltaNet 30층은 상태 크기 고정, full-attention 10층은 QSA로 top-k 토큰만 어텐션).
+The slower early intervals were system load / thermals; speed stays nearly constant as the context grows (the 30
+DeltaNet layers have a fixed-size state, and the 10 full-attention layers attend only to the QSA top-k tokens).
 
-### 긴 컨텍스트 (Metal)
-- **QSA 점수 병렬화** (`qsa_score`): (그룹 블록 × 쿼리) 그리드, 쿼리 헤드는 threadgroup 메모리. 1024 쿼리 단위 서브배치로 점수 버퍼 크기 고정.
-- **Radix top-k** (`qsa_select`): 4패스 8비트 히스토그램 + simdgroup prefix scan (기존 32회 이진탐색 대체), 동점은 낮은 인덱스.
-- **GQA 공유 어텐션** (`attn_gqa`): (t, kv head, split) 스레드그룹, 16토큰 K/V 타일을 한 번 로드해 8개 쿼리 헤드가 공유.
-- **Flash-decoding split**: 디코드 시 선택된 ~2k 키를 최대 32개 스레드그룹으로 분할 후 `attn_combine` 으로 병합.
-- RoPE는 `precise::sin/cos` (64k+ 위치에서 fast-math 범위 축소 오차 방지).
-- 프리필 청크 기본 4096 (MoE 전문가 가중치 재사용 ↑).
-- 실제 체크포인트 텐서는 8바이트 정렬뿐 → 가중치 벡터를 8바이트 2회 로드 (속도 차이 없음). n-gram 테이블(20 GB, CPU 전용) 샤드는 GPU에 매핑하지 않음 (GPU 매핑 41 GB).
+### Long context (Metal)
 
-### 디코드 최적화 (Metal)
-- **Hyper-connection 융합**: RMSNorm을 선형성으로 GEMV에 접어 넣음 (`hc_down`: norm+down+inject+SiLU, `hc_up_mix`: up+sigmoid+mix) — 6 dispatch → 2.
-- **Shared expert를 routed 슬롯 K로**: FP8 shared expert를 포인터 테이블 9번째 전문가로 → `moe_gate_up`/`moe_down` 한 번에 9개.
-- **레지스터 상주 DeltaNet 재귀** (`dn_recurrent_reg`): 헤드당 1024 스레드, 상태를 호출당 1회 읽기/쓰기, q/k L2 norm 내장.
-- **Split-K GEMV**: 출력 행이 적은 투영(라우터, HC down, k/v, shared)은 행당 스레드그룹 1개.
-- **동시 디스패치**: 같은 입력을 읽는 투영(q/k/v/idx, qkv/z/b/a, router/shared gate)은 barrier 없이 겹쳐 실행.
-- `moe_down` 포인터 테이블을 threadgroup 메모리에 캐시, 라우터 top-k는 simdgroup 리덕션.
-- 디버그: `FQ_TIMING=1` (디코드 wall/encode/GPU), `FQ_PROF=1` (단계별 GPU 시간), `FQ_BENCH_LAYERS=N [FQ_BENCH_ONLY=hc|dn|moe|...]`, `FQ_NOFUSE=1`, `FQ_SERIAL=1`, `FQ_LOGIT_MB=N` (`--dump` 할 때 all-logits 버퍼 상한, 기본 64), `FQ_METAL3=1` (Metal 3.1로 컴파일 → 텐서 연산 끔), `FQ_PROF=prefill` (프리필 구간별 경과 시간),
-  `FQ_GEMM_TC=0` / `FQ_MOE_GROUPED=0` / `FQ_DN_CHUNK=0` / `FQ_ATTN_MMA=0` (프리필 최적화 경로를 하나씩 끔), `FQ_PLE_IO=N`, `FQ_NO_PREFETCH=1`, `FQ_PLE_STAT=1` (n-gram 읽기).
+- **Parallel QSA scoring** (`qsa_score`): (group block × query) grid, query heads in threadgroup memory. Sub-batches of
+  1024 queries keep the score buffer size fixed.
+- **Radix top-k** (`qsa_select`): 4 passes of 8-bit histograms + simdgroup prefix scan (replacing 32 rounds of binary
+  search); ties go to the lower index.
+- **GQA-shared attention** (`attn_gqa`): (t, kv head, split) threadgroups; each 16-token K/V tile is loaded once and
+  shared by the 8 query heads.
+- **Flash-decoding split**: during decode the ~2k selected keys are split over up to 32 threadgroups and merged by `attn_combine`.
+- RoPE uses `precise::sin/cos` (avoids fast-math range-reduction error at positions of 64k+).
+- Default prefill chunk 4096 (more reuse of the MoE expert weights).
+- The released checkpoint's tensors are only 8-byte aligned → weight vectors are loaded as two 8-byte halves (no speed
+  difference). The n-gram table shards (20 GB, CPU only) are not mapped for the GPU (41 GB GPU-mapped).
+
+### Decode optimizations (Metal)
+
+- **Fused hyper-connections**: RMSNorm folded into the GEMVs by linearity (`hc_down`: norm + down + inject + SiLU,
+  `hc_up_mix`: up + sigmoid + mix): 6 dispatches → 2.
+- **Shared expert as routed slot K**: the FP8 shared expert is the 9th expert in the pointer table → `moe_gate_up` /
+  `moe_down` handle all 9 at once.
+- **Register-resident DeltaNet recurrence** (`dn_recurrent_reg`): 1024 threads per head, the state read and written once
+  per call, q/k L2 norm built in.
+- **Split-K GEMV**: projections with few output rows (router, HC down, k/v, shared) use one threadgroup per row.
+- **Concurrent dispatch**: projections that read the same input (q/k/v/idx, qkv/z/b/a, router / shared gate) overlap
+  without barriers.
+- The `moe_down` pointer table is cached in threadgroup memory; the router top-k is a simdgroup reduction.
+
+## Debug environment variables
+
+| Variable | Effect |
+|---|---|
+| `FQ_TIMING=1` | Decode wall / encode / GPU time |
+| `FQ_PROF=1` | GPU time per stage |
+| `FQ_PROF=prefill` | Wall time per prefill stage, per token |
+| `FQ_BENCH_LAYERS=N [FQ_BENCH_ONLY=hc\|dn\|moe\|...]` | At exit, GPU time of N decode layers (or of one stage only) |
+| `FQ_NOFUSE=1`, `FQ_FUSE_OFF=hc,slot,dn,gqa`, `FQ_SERIAL=1` | Turn off all / single fused decode paths; serial instead of concurrent dispatch |
+| `FQ_GEMM_TC=0`, `FQ_MOE_GROUPED=0`, `FQ_DN_CHUNK=0`, `FQ_ATTN_MMA=0` | Turn off one prefill optimization each (tensor-op GEMM, grouped MoE, chunked DeltaNet, matrix attention) |
+| `FQ_ATTN_SKIP=1\|2\|4` | Skip QSA scoring / selection / attention (timing only; output is wrong) |
+| `FQ_METAL3=1` | Compile the kernels as Metal 3.1 (no tensor ops) |
+| `FQ_LOGIT_MB=N` | Cap of the all-logits buffer used by `--dump` (default 64) |
+| `FQ_PLE_IO=N`, `FQ_NO_PREFETCH=1`, `FQ_PLE_STAT=1` | n-gram table: I/O threads (0 = sequential), no prefetch, read statistics |
+| `FQ_MTP_EVAL=1` | Teacher-forced MTP draft accuracy |
