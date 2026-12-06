@@ -33,6 +33,7 @@ static void usage() {
           "  --prompt-tokens N  repeat/truncate the prompt token ids to exactly N tokens (long-context benchmarks)\n"
           "  --report N         print throughput every N tokens during prefill and decode\n"
           "  --mtp              speculative decoding with the model's MTP head (Metal; lossless)\n"
+          "  --expert-cache GB  keep only GB of routed experts in memory, read the rest from SSD on demand (Metal)\n"
           "  --vision-dump IMG PREFIX [--image-max-tokens N]   preprocess + encode IMG: PREFIX.patches.bin\n"
           "                     (int32 gh, gw, then float32 patches) and PREFIX.feat.bin (float32 [tokens][hidden]);\n"
           "                     with --vision-ane PKG the features come from the Core ML (ANE) model\n");
@@ -105,6 +106,8 @@ int main(int argc, char** argv) {
     } else if (a == "--prompt-tokens") prompt_tokens = std::stoi(next());
     else if (a == "--report") report = std::stoi(next());
     else if (a == "--mtp") opt.mtp = true;
+    else if (a == "--expert-cache") opt.expert_cache_gb = std::stod(next());
+    else if (a == "--expert-cache-dir") opt.expert_cache_dir = next();
     else if (a == "--vision-dump") { vis_img = next(); vis_out = next(); }
     else if (a == "--image-max-tokens") image_max_tokens = std::stoi(next());
     else if (a == "--vision-ane") vis_ane = next();

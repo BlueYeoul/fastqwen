@@ -6,12 +6,17 @@
 #include "metal_model.h"
 
 #include <Accelerate/Accelerate.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
 #include <cmath>
 #include <cstring>
+#include <deque>
+#include <future>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <map>
 #include <tuple>
 #include <unordered_map>
@@ -184,6 +189,7 @@ class MetalModel : public Engine {
   void quantizeDense(DenseFP8 mode);
   size_t denseBytesPerToken() const;
   Enc begin(__strong id<MTLCommandBuffer>& cb);
+  Enc encoderOn(id<MTLCommandBuffer> cb);  // a new encoder (with the weight residency) on an open command buffer
 
   void linear(const Enc& e, const Lin& L, id<MTLBuffer> x, size_t xOff, id<MTLBuffer> y, size_t yOff, int T);
   void rmsGroup(const Enc& e, id<MTLBuffer> x, id<MTLBuffer> w, id<MTLBuffer> out, int rows, int gsize, int groups,
@@ -198,15 +204,16 @@ class MetalModel : public Engine {
   const ImageStore* store_ = nullptr;
   id<MTLBuffer> ropeBuf_, bOvr, bOvrRows;
   size_t ropeOff() const { return (size_t)lane_ * (opt_.max_context + 16) * 12; }
-  void mtpLayer(__strong id<MTLCommandBuffer>& cb, Enc& e, id<MTLBuffer> hbuf, int hrow0, int T, id<MTLBuffer> tok,
-                size_t tokOff, int pos0);
+  // embOff: byte offset in bEmb_ of the T staged embedding rows of the next tokens
+  void mtpLayer(__strong id<MTLCommandBuffer>& cb, Enc& e, id<MTLBuffer> hbuf, int hrow0, int T, size_t embOff,
+                int pos0);
   void applyRestore(const Enc& e);
   void gatedResidual(const Enc& e, const GRes& g, size_t Hoff, int T);
   void inject(const Enc& e, int T);
   void deltanet(const Enc& e, int l, int T);
   void attention(const Enc& e, int l, int T, int pos0);
   void sharedExpert(const Enc& e, const MoW& m, int T, bool withRouter);
-  void moeDecode(const Enc& e, const MoW& m, int T);
+  void moeDecode(__strong id<MTLCommandBuffer>& cb, Enc& e, const MoW& m, int T);
   void moePrefill(__strong id<MTLCommandBuffer>& cb, Enc& e, const MoW& m, int T);
   void ple(const Enc& e, int l, const PleW& p, int T);
   // n-gram table rows (T x (ngram_size-1)*heads_per_ngram) for positions [pos0, pos0+T) of tok[]; tok[i] for i < 0 is
@@ -229,6 +236,113 @@ class MetalModel : public Engine {
   // no-copy GPU views of the mmap'd shards, created only for shards holding GPU-used tensors (the 20 GB n-gram
   // table is read by the CPU only, so its shards are never made GPU-resident)
   std::vector<id<MTLBuffer>> fileBufs_, gpuBufs_, owned_;
+  // after load: GPU views of only the live parts of each shard (compactWeights); [lo, hi) are file offsets
+  struct Seg { size_t lo, hi; id<MTLBuffer> buf; };
+  std::vector<std::vector<Seg>> segs_;
+  template <class F> void forEachLin(F&& f);
+  void compactWeights();
+  // expert cache (--expert-cache GB): the weights of the routed experts are not mapped for the GPU; they live in a pool
+  // of fixed-size slots, read from the shards (pread, bypassing the page cache) when the router picks an expert that is
+  // not in the pool. Their block scales (768 bytes per expert) are all kept in memory.
+  bool xc_ = false;
+  bool xcPredict_ = !getenv("FQ_XC_NO_PREDICT");
+  size_t xcStride_ = 0, xcRel_[3] = {}, xcLen_[3] = {}, xcSLen_[3] = {};  // gate, up, down weights / scales
+  int xcSlots_ = 0, xcPerBuf_ = 0, xcFilled_ = 0;
+  std::vector<id<MTLBuffer>> xcBufs_;
+  id<MTLBuffer> xcScales_;
+  struct ExpSrc { int file[3]; size_t off[3]; };
+  std::vector<ExpSrc> xcSrc_;            // [layer * E + expert]
+  std::vector<int> xcSlotOf_, xcOwner_;  // key -> slot (-1: not cached), slot -> key (-1: free)
+  std::vector<uint64_t> xcTick_;         // slot -> stamp of the last MoE call that used it
+  uint64_t xcStamp_ = 0;
+  std::vector<int> xcFd_, xcMiss_, xcCand_;
+  long xcHits_ = 0, xcLoads_ = 0;
+  double xcLoadT_ = 0;
+  // the expert weights copied once into one file of slot-sized records on a fast disk (--expert-cache-dir): one
+  // aligned read per expert instead of reads scattered over the shards (that may sit on a slow external disk)
+  int xcFileFd_ = -1;
+  std::string xcFilePath_;
+  void xcOpenFile(const std::string& dir);
+  void xcRead(int key, int part, uint8_t* dst);  // part 0..2 of expert `key`
+  void xcReadSrc(const ExpSrc& src, int part, uint8_t* dst);  // from the shards
+  // prefill: the experts of the next MoE layer, read in the background while the GPU runs this one
+  std::unique_ptr<IoPool> xcIo_;
+  std::future<void> xcPf_;
+  std::vector<int> xcPfKeys_;
+  long xcPfLoads_ = 0;
+  // assigns slots to `keys` (slotOf must be -2 for them): free slots first, then by recency (LRU, or MRU when mru);
+  // slots with tick >= protect are not taken; the new slots get tick `st`
+  void xcAssign(const std::vector<int>& keys, uint64_t protect, uint64_t st, bool mru);
+  void xcPrefetch(int layer, uint64_t protect);
+  void xcPrefetchIds(int layer, const int* ids, int n);
+  int xcPredictEnc(const Enc& e, int T);
+  void xcLaunch(uint64_t protect, bool mru);  // assign slots to xcPfKeys_ and read them in the background
+  id<MTLBuffer> bLogitsP, bIdsP, bWtsP;     // predicted top-k of the next MoE layer (decode)
+  long xcPredHit_ = 0;                      // lookups served by a predicted prefetch
+  // pinned layers: all 256 experts kept (never evicted); once complete, the layer's MoE runs without the CPU round trip.
+  // Chosen once from the decode misses per layer after a warm-up; as many as leave >= half a layer's experts per
+  // other layer to the LRU part of the pool (FQ_XC_PIN=N overrides the count).
+  static constexpr uint64_t kPinned = ~0ull;
+  std::vector<uint8_t> xcPin_;
+  std::vector<int> xcCnt_;        // layer -> experts resident
+  std::vector<double> xcMissL_;   // layer -> decode misses during the warm-up
+  long xcDecCalls_ = 0;
+  int xcPinF_ = 0;
+  bool xcPinChosen_ = false;
+  void xcChoosePins();
+  void xcAddFill(int max);        // append missing experts of incomplete pinned layers to xcPfKeys_
+  bool xcSyncFree(int layer) {    // pinned and complete (and no read of it in flight)
+    if (!xc_ || layer >= (int)xcPin_.size() || !xcPin_[layer] || xcCnt_[layer] < c_.n_experts) return false;
+    xcWaitPrefetch();
+    return true;
+  }
+  std::vector<uint8_t> xcPred_;             // slot -> filled by a prediction, not used yet
+  void xcWaitPrefetch() {
+    if (!xcPf_.valid()) return;
+    double t0 = now_s();
+    xcPf_.get();
+    xcLoadT_ += now_s() - t0;
+  }
+  void initExpertCache(double gb, const std::string& dir);
+  // makes the experts in ids[0..n) (values >= n_experts ignored) of MoE layer `layer` resident and points the layer's
+  // expert table and Lins at their slots; call with no GPU work in flight
+  void ensureExperts(int layer, const int* ids, int n);
+  // After the GPU top-k of an MoE layer: the GPU signals xcEv_, the CPU (in wait()) loads the picked experts of the
+  // layer (bIds, n entries) and signals back, and the GPU goes on, all inside one command buffer (no commit/wait
+  // round trip per layer).
+  id<MTLSharedEvent> xcEv_;
+  uint64_t xcEvV_ = 0;
+  struct XcReq { uint64_t sig, resume; int layer, n, pn; };  // pn: predicted next-layer picks in bIdsP
+  std::deque<XcReq> xcReq_;
+  void xcSync(__strong id<MTLCommandBuffer>& cb, Enc& e, int n, int pn = 0) {
+    [e.e endEncoding];
+    uint64_t sig = ++xcEvV_, res = ++xcEvV_;
+    [cb encodeSignalEvent:xcEv_ value:sig];
+    [cb encodeWaitForEvent:xcEv_ value:res];
+    xcReq_.push_back({sig, res, moeLayer_, n, pn});
+    e = encoderOn(cb);
+  }
+  // serve the expert requests of the committed command buffer cb (FIFO), until done or cb ends without reaching one
+  double xcSpinT_ = 0, xcSrvT_ = 0;
+  long xcNSync_ = 0;
+  void xcServe(id<MTLCommandBuffer> cb) {
+    while (!xcReq_.empty()) {
+      XcReq r = xcReq_.front();
+      double t0 = now_s();
+      while (xcEv_.signaledValue < r.sig && cb.status < MTLCommandBufferStatusCompleted) {}
+      if (xcEv_.signaledValue < r.sig) { xcReq_.clear(); return; }  // failed before reaching it
+      double t1 = now_s();
+      xcReq_.pop_front();
+      ensureExperts(r.layer, (const int*)bIds.contents, r.n);
+      xcEv_.signaledValue = r.resume;
+      xcSpinT_ += t1 - t0; xcSrvT_ += now_s() - t1; xcNSync_++;
+      // the next layer's router applied to this layer's input: start reading its likely picks, while the GPU runs
+      // this layer's experts (it only evicts slots older than this layer's and points entries of other layers)
+      if (r.pn) xcPrefetchIds(r.layer + 1, (const int*)bIdsP.contents, r.pn);
+    }
+  }
+  void xcPoint(int layer, int e, int slot);
+  std::vector<std::pair<int, std::pair<size_t, size_t>>> deadRanges_;  // requantized sources: (file, [lo, hi))
   size_t allocd_ = 0;  // bytes of all buffers this engine allocated (excludes the no-copy shard views)
   id<MTLBuffer> fileBuf(int file) {
     if (!fileBufs_[file]) {
@@ -241,8 +355,17 @@ class MetalModel : public Engine {
     return fileBufs_[file];
   }
   std::vector<LayW> L_;
-  id<MTLBuffer> embedBuf_;
-  size_t embedOff_ = 0;
+  // token embeddings: the BF16 table stays in the CPU mapping; the rows a pass needs are copied into bEmb_
+  // (region 0: main chunk, max_chunk rows; region 1: MTP rows, kFusedT rows) and read through the identity bIota_
+  const uint16_t* embedHost_ = nullptr;
+  id<MTLBuffer> bEmb_, bIota_;
+  size_t stageEmbed(const uint32_t* tok, int n, int region) {
+    size_t hs = c_.hidden, row = hs * 2, base = region ? (size_t)opt_.max_chunk * row : 0;
+    FQ_CHECK(n <= (region ? kFusedT : opt_.max_chunk), "stageEmbed: %d rows\n", n);
+    auto dst = (uint8_t*)bEmb_.contents + base;
+    for (int i = 0; i < n; i++) memcpy(dst + (size_t)i * row, embedHost_ + (size_t)tok[i] * hs, row);
+    return base;
+  }
   Lin lmHead_;
   GRes finalMix_;
 
@@ -284,7 +407,8 @@ class MetalModel : public Engine {
   bool pleStat_ = getenv("FQ_PLE_STAT") != nullptr;
   double pleDecT_ = 0, plePreT_ = 0;
   long pleDecTok_ = 0, plePreTok_ = 0, pleDecFlt_ = 0, plePreFlt_ = 0;
-  double tGpu_ = 0, tWall_ = 0, tEnc_ = 0;
+  double tGpu_ = 0, tWall_ = 0, tEnc_ = 0, tLoad_ = 0;
+  long nLoad_ = 0, nLoadRun_ = 0;
   long nRun_ = 0;
   int draftVocab_ = 0;
   int evalN_ = 0, evalJ0_ = 0;
@@ -296,6 +420,12 @@ class MetalModel : public Engine {
   // multi-token fused hyper-connection kernels (per-token grid rows) up to this many tokens; speculative verify
   // chunks stay below 8 so every projection runs the per-token GEMV path (bit-identical to single-token decode)
   static constexpr int kFusedT = 8;
+  // FQ_EXPERT_LOG=FILE: append the routing of every CPU-routed MoE call (with FQ_MOE_DEC_T=0 that is all of them):
+  // per call int32 layer, int32 T, then T x top_k uint8 expert ids and T x top_k float32 weights
+  FILE* expLog_ = getenv("FQ_EXPERT_LOG") ? fopen(getenv("FQ_EXPERT_LOG"), "ab") : nullptr;
+  int moeLayer_ = 0;
+  std::vector<int> logIds_;
+  std::vector<float> logW_;
   int moeDecT_ = std::min(kMoeDecMax, getenv("FQ_MOE_DEC_T") ? atoi(getenv("FQ_MOE_DEC_T")) : kMoeDecMax);
   bool gqa_ = false;  // GQA-shared attention kernel (head_dim 256 or 128, <= 8 query heads per kv head)
   int hcPart_ = 0;
@@ -334,6 +464,7 @@ class MetalModel : public Engine {
   }();
   long nWait_ = 0;
   void wait(id<MTLCommandBuffer> cb) {
+    if (!xcReq_.empty()) xcServe(cb);
     [cb waitUntilCompleted];
     nWait_++;
     bool inject = std::find(failAt_.begin(), failAt_.end(), nWait_) != failAt_.end();
@@ -406,7 +537,7 @@ class MetalModel : public Engine {
         if (only == "lm") linear(e, lmHead_, bMixed, 0, bLogits, 0, 1);
         if (all || only == "inj") inject(e, 1);
         if (all || only == "hc") gatedResidual(e, L.mlpHC, 0, 1);
-        if (all || only == "moe") moeDecode(e, L.moe, 1);
+        if (all || only == "moe") { moeLayer_ = l; moeDecode(cb, e, L.moe, 1); }
         if (all || only == "inj") inject(e, 1);
       }
       [e.e endEncoding];
@@ -417,6 +548,9 @@ class MetalModel : public Engine {
     fprintf(stderr, "[bench] %-8s %d decode layers: %.3f ms total, %.1f us/layer (min of 5)\n", benchOnly_.c_str(), N, best * 1e3, best / N * 1e6);
   }
   ~MetalModel() override {
+    if (xcPf_.valid()) xcPf_.wait();
+    if (xcFileFd_ >= 0) close(xcFileFd_);
+    for (int fd : xcFd_) close(fd);
     io_.reset();  // background prefetch reads the mmap'd tables
     if (const char* b = getenv("FQ_BENCH_LAYERS")) {
       std::string list = getenv("FQ_BENCH_ONLY") ? getenv("FQ_BENCH_ONLY") : "";
@@ -428,9 +562,13 @@ class MetalModel : public Engine {
         p = q == std::string::npos ? q : q + 1;
       } while (p != std::string::npos);
     }
+    if (timing_ && xcNSync_)
+      fprintf(stderr, "[timing] expert syncs: %ld, CPU waiting for the GPU %.2f s, serving %.3f s | prefetched %ld, "
+              "of which used %ld | %d layers pinned\n", xcNSync_, xcSpinT_, xcSrvT_, xcPfLoads_, xcPredHit_, xcPinF_);
     if (nRun_)
-      fprintf(stderr, "[timing] decode forward: wall %.2f ms, encode %.2f ms, GPU %.2f ms\n", tWall_ / nRun_ * 1e3,
-              tEnc_ / nRun_ * 1e3, tGpu_ / nRun_ * 1e3);
+      fprintf(stderr, "[timing] decode forward: wall %.2f ms, encode %.2f ms, GPU %.2f ms, expert loads %.2f ms (%.2f/forward, %.1f%% of forwards)\n",
+              tWall_ / nRun_ * 1e3, tEnc_ / nRun_ * 1e3, tGpu_ / nRun_ * 1e3, tLoad_ / nRun_ * 1e3,
+              (double)nLoad_ / nRun_, 100.0 * nLoadRun_ / nRun_);
     if (pleStat_ && (pleDecTok_ || plePreTok_))
       fprintf(stderr, "[ple] n-gram gather: prefill %ld tok %.2f s (%.1f us/tok, %ld major faults) | decode %ld tok %.3f s "
               "(%.1f us/tok, %ld major faults)\n", plePreTok_, plePreT_, plePreT_ / std::max(1L, plePreTok_) * 1e6, plePreFlt_,
@@ -489,8 +627,8 @@ MetalModel::MetalModel(const std::string& dir, const Options& opt) : opt_(opt) {
   const std::string P = "model.language_model.";
   {
     auto& t = st_->get(P + "embed_tokens.weight");
-    embedBuf_ = fileBuf(t.file);
-    embedOff_ = t.file_offset;
+    FQ_CHECK(t.dtype == DType::BF16 && t.shape.size() == 2 && t.shape[1] == c_.hidden, "embed_tokens: unsupported\n");
+    embedHost_ = (const uint16_t*)t.data;
   }
   lmHead_ = lin("lm_head");
   finalMix_ = gres(P + "hyper_connection_mixer.", false);
@@ -537,7 +675,7 @@ MetalModel::MetalModel(const std::string& dir, const Options& opt) : opt_(opt) {
   bIQK = fb(T * (c.idx_heads + 1) * c.idx_dim); bIQ = fb(T * c.idx_heads * c.idx_dim);
   bAttn = fb(T * c.n_heads * c.head_dim);
   bSel = fb(T * maxSel_); bCnt = fb(T); bSC = fb(std::min<size_t>(T, kScoreRows) * maxGroups_);
-  bLogitsE = fb(T * c.n_experts); bIds = fb(kMoeDecMax * (c.top_k + 1)); bWts = fb(kMoeDecMax * (c.top_k + 1)); bR = fb(kFusedT * c.hc); bAttnPart = fb((size_t)kSplitT * c.n_heads * kMaxSplit * (c.head_dim + 2)); bMoeH = fb((size_t)kMoeDecMax * (c.top_k + 1) * c.moe_inter);
+  bLogitsE = fb(T * c.n_experts); bLogitsP = fb((size_t)kMoeDecMax * c.n_experts); bIdsP = fb(kMoeDecMax * (c.top_k + 1)); bWtsP = fb(kMoeDecMax * (c.top_k + 1)); bIds = fb(kMoeDecMax * (c.top_k + 1)); bWts = fb(kMoeDecMax * (c.top_k + 1)); bR = fb(kFusedT * c.hc); bAttnPart = fb((size_t)kSplitT * c.n_heads * kMaxSplit * (c.head_dim + 2)); bMoeH = fb((size_t)kMoeDecMax * (c.top_k + 1) * c.moe_inter);
   bSG = fb(T * c.shared_inter); bSU = fb(T * c.shared_inter); bSGate = fb(T);
   bXe = fb(T * hs); bGe = fb(T * c.moe_inter); bUe = fb(T * c.moe_inter); bDe = fb(T * hs);
   bIdxE = fb(T * c.top_k); bWE = fb(T * c.top_k);
@@ -554,7 +692,16 @@ MetalModel::MetalModel(const std::string& dir, const Options& opt) : opt_(opt) {
     bMoeD = bPleGVN.length >= (size_t)kMoePassMin * hs * 4 ? bPleGVN : fb(rows * hs);
     moePassRows_ = (int)std::min<size_t>(rows, bMoeD.length / ((size_t)hs * 4)) / 32 * 32;
   }
-  bTok = fb(T); bLogits = fb((size_t)(logitRows_ + 1) * c.vocab);
+  bTok = fb(T);
+  bEmb_ = [dev_ newBufferWithLength:(T + kFusedT) * hs * 2 options:MTLResourceStorageModeShared];
+  allocd_ += bEmb_.length;
+  {
+    std::vector<uint32_t> iota(std::max<size_t>(T, kFusedT));
+    for (size_t i = 0; i < iota.size(); i++) iota[i] = (uint32_t)i;
+    bIota_ = [dev_ newBufferWithBytes:iota.data() length:iota.size() * 4 options:MTLResourceStorageModeShared];
+    allocd_ += bIota_.length;
+  }
+  bLogits = fb((size_t)(logitRows_ + 1) * c.vocab);
   int NL = (int)L_.size();  // + MTP layer (full attention) when enabled
   for (auto* v : {&linConv_, &linS_, &kCache_, &vCache_, &ikCache_, &kcCache_, &pleConv_, &linSck_, &linConvCk_,
                   &pleConvCk_})
@@ -581,6 +728,8 @@ MetalModel::MetalModel(const std::string& dir, const Options& opt) : opt_(opt) {
   ropeBuf_ = lazyBuf((size_t)opt.lanes * (opt.max_context + 16) * 12);
   if (opt.vision && c_.vis.depth > 0 && st_->has("model.visual.patch_embed.proj.weight")) loadVision();
   if (opt.dense_fp8 != DenseFP8::None) quantizeDense(opt.dense_fp8);
+  if (opt.expert_cache_gb > 0) initExpertCache(opt.expert_cache_gb, opt.expert_cache_dir);
+  compactWeights();
   gqa_ = fuse_ && !off("gqa") && (c.head_dim == 256 || c.head_dim == 128) && c.n_heads % c.n_kv == 0 && c.n_heads / c.n_kv <= 8;
   sharedSlot_ = fuse_ && !off("slot");
   for (auto& L : L_) {
@@ -601,9 +750,9 @@ MetalModel::MetalModel(const std::string& dir, const Options& opt) : opt_(opt) {
     size_t gb = 0;
     for (id<MTLBuffer> b : gpuBufs_) gb += b.length;
     if (opt.verbose)
-      fprintf(stderr, "[fq-metal] %s | loaded %d layers in %.2fs | dense bytes/token %.2f GB | GPU-mapped weights %.1f GB (%zu of %zu shards) | prefill GEMM %s\n",
+      fprintf(stderr, "[fq-metal] %s | loaded %d layers in %.2fs | dense bytes/token %.2f GB | GPU-mapped weights %.1f GB (%zu views of %zu shards) | prefill GEMM %s\n",
               dev_.name.UTF8String, (int)L_.size(), now_s() - t0, denseBytesPerToken() / 1e9, gb / 1e9, gpuBufs_.size(),
-              fileBufs_.size(), gemmTc_ ? "tensor ops" : "simdgroup");
+              std::count_if(segs_.begin(), segs_.end(), [](auto& v) { return !v.empty(); }), gemmTc_ ? "tensor ops" : "simdgroup");
   }
 }
 
@@ -744,12 +893,17 @@ void MetalModel::loadLayer(LayW& w, const std::string& pre, bool full, bool with
 
 Enc MetalModel::begin(__strong id<MTLCommandBuffer>& cb) {
   cb = [q_ commandBuffer];
+  return encoderOn(cb);
+}
+
+Enc MetalModel::encoderOn(id<MTLCommandBuffer> cb) {
   static const bool serial = getenv("FQ_SERIAL") != nullptr;
   Enc e{serial ? [cb computeCommandEncoder] : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent],
         &psos_};
   [e.e useResources:gpuBufs_.data() count:gpuBufs_.size() usage:MTLResourceUsageRead];
   // re-quantised weights are reached through the expert pointer table too (shared-expert slot): make them resident
   if (!owned_.empty()) [e.e useResources:owned_.data() count:owned_.size() usage:MTLResourceUsageRead];
+  if (!xcBufs_.empty()) [e.e useResources:xcBufs_.data() count:xcBufs_.size() usage:MTLResourceUsageRead];
   return e;
 }
 
@@ -758,6 +912,8 @@ void MetalModel::quantizeDense(DenseFP8 mode) {
   Enc e = begin(cb);
   auto q = [&](Lin& L) {
     if (L.fp8) return;
+    for (size_t f = 0; f < fileBufs_.size(); f++)
+      if (fileBufs_[f] == L.w) deadRanges_.push_back({(int)f, {L.wOff, L.wOff + L.bytes()}});
     int br = (L.rows + 127) / 128, bc = (L.cols + 127) / 128;
     id<MTLBuffer> qb = [dev_ newBufferWithLength:(size_t)L.rows * L.cols options:MTLResourceStorageModeShared];
     allocd_ += qb.length;
@@ -789,6 +945,480 @@ void MetalModel::quantizeDense(DenseFP8 mode) {
   [cb waitUntilCompleted];
 }
 
+template <class F>
+void MetalModel::forEachLin(F&& f) {
+  auto g = [&](GRes& r) { f(r.down); f(r.up); f(r.inject); };
+  f(lmHead_);
+  g(finalMix_);
+  for (auto& L : L_) {
+    for (Lin* x : {&L.lin.qkv, &L.lin.z, &L.lin.b, &L.lin.a, &L.lin.out, &L.att.q, &L.att.k, &L.att.v, &L.att.o,
+                   &L.att.idx, &L.moe.router, &L.moe.shGate, &L.moe.shUp, &L.moe.shDown, &L.moe.shG})
+      f(*x);
+    for (auto* v : {&L.moe.gate, &L.moe.up, &L.moe.down})
+      for (Lin& x : *v) f(x);
+    if (L.ple) { f(L.ple->key); f(L.ple->value); }
+    g(L.attnHC);
+    g(L.mlpHC);
+  }
+  if (mtpOn_) { f(fcEmb_); f(fcHid_); g(mtpMix_); }
+  if (vis_) {
+    f(vis_->patch); f(vis_->m1); f(vis_->m2);
+    for (auto& B : vis_->blocks) for (Lin* x : {&B.qkv, &B.proj, &B.fc1, &B.fc2}) f(*x);
+  }
+}
+
+// The shards were wrapped whole while loading. A command buffer makes every buffer it uses resident, so the
+// BF16 sources of the re-quantized projections (~3.6 GB, never read again) would stay in memory with the experts.
+// Rewrap only the tensors the GPU still reads, as page-aligned segments of the same mappings, repoint the weights
+// (and the expert pointer tables) at them, and let the kernel drop the dead pages.
+void MetalModel::compactWeights() {
+  const auto& files = st_->files();
+  segs_.assign(files.size(), {});
+  if (getenv("FQ_NO_COMPACT")) {
+    for (size_t i = 0; i < files.size(); i++)
+      if (fileBufs_[i]) segs_[i].push_back({0, files[i].mapped, fileBufs_[i]});
+    return;
+  }
+  std::map<std::pair<int, size_t>, size_t> nbytes;  // (file, offset) -> tensor bytes
+  for (auto& kv : st_->all()) nbytes[{kv.second.file, kv.second.file_offset}] = kv.second.nbytes;
+  auto fileOf = [&](id<MTLBuffer> b) {
+    if (b)
+      for (size_t i = 0; i < fileBufs_.size(); i++)
+        if (fileBufs_[i] == b) return (int)i;
+    return -1;
+  };
+  std::vector<std::vector<std::pair<size_t, size_t>>> live(files.size());
+  auto use = [&](id<MTLBuffer> b, size_t off) {
+    int f = fileOf(b);
+    if (f < 0) return;
+    auto it = nbytes.find({f, off});
+    FQ_CHECK(it != nbytes.end(), "compactWeights: no tensor at file %d offset %zu\n", f, off);
+    live[f].push_back({off, off + it->second});
+  };
+  forEachLin([&](Lin& L) { use(L.w, L.wOff); use(L.s, L.sOff); });
+  const size_t pg = (size_t)getpagesize();
+  auto up = [&](size_t x) { return (x + pg - 1) / pg * pg; };
+  size_t total = 0;
+  for (size_t i = 0; i < files.size(); i++) {
+    auto& v = live[i];
+    std::sort(v.begin(), v.end());
+    for (size_t k = 0; k < v.size();) {
+      size_t lo = v[k].first / pg * pg, hi = v[k].second;
+      // tensors whose pages touch share a segment; a dead tensor between two live ones splits them
+      for (k++; k < v.size() && v[k].first / pg * pg <= up(hi); k++) hi = std::max(hi, v[k].second);
+      hi = std::min(files[i].mapped, up(hi));
+      id<MTLBuffer> b = [dev_ newBufferWithBytesNoCopy:files[i].base + lo length:hi - lo
+                                               options:MTLResourceStorageModeShared deallocator:nil];
+      FQ_CHECK(b, "newBufferWithBytesNoCopy failed (%s +%zu, %zu bytes)\n", files[i].path.c_str(), lo, hi - lo);
+      segs_[i].push_back({lo, hi, b});
+      total += hi - lo;
+    }
+  }
+  auto remap = [&](__strong id<MTLBuffer>& b, size_t& off) {
+    int f = fileOf(b);
+    if (f < 0) return;
+    for (const Seg& sg : segs_[f])
+      if (off >= sg.lo && off < sg.hi) { b = sg.buf; off -= sg.lo; return; }
+    FQ_CHECK(false, "compactWeights: offset %zu of file %d not in a segment\n", off, f);
+  };
+  forEachLin([&](Lin& L) { remap(L.w, L.wOff); remap(L.s, L.sOff); });
+  auto addr = [](id<MTLBuffer> b, size_t o) { return (uint64_t)b.gpuAddress + o; };
+  for (auto& L : L_) {
+    if (xc_) break;  // the expert cache points the tables at its slots
+    auto* t = (ExpertPtrs*)L.moe.table.contents;
+    for (int e = 0; e < c_.n_experts; e++) {
+      const Lin &g = L.moe.gate[e], &u = L.moe.up[e], &d = L.moe.down[e];
+      t[e] = {addr(g.w, g.wOff), addr(g.s, g.sOff), addr(u.w, u.wOff), addr(u.s, u.sOff), addr(d.w, d.wOff),
+              addr(d.s, d.sOff)};
+    }
+  }
+  // dead pages: the re-quantized sources (whole pages only; a page shared with a live tensor stays)
+  size_t freed = 0;
+  for (auto& d : deadRanges_) {
+    size_t lo = (d.second.first + pg - 1) / pg * pg, hi = d.second.second / pg * pg;
+    if (hi > lo && madvise(files[d.first].base + lo, hi - lo, MADV_DONTNEED) == 0) freed += hi - lo;
+  }
+  size_t before = 0;
+  for (id<MTLBuffer> b : gpuBufs_) before += b.length;
+  gpuBufs_.clear();
+  for (auto& v : segs_) for (auto& sg : v) gpuBufs_.push_back(sg.buf);
+  fileBufs_.assign(files.size(), nil);
+  if (opt_.verbose)
+    fprintf(stderr, "[fq-metal] GPU weight views: %.2f GB -> %.2f GB in %zu segments (%.2f GB of re-quantized "
+            "sources released)\n", before / 1e9, total / 1e9, gpuBufs_.size(), freed / 1e9);
+}
+
+void MetalModel::initExpertCache(double gb, const std::string& dir) {
+  const int E = c_.n_experts, NL = (int)L_.size();
+  const auto& files = st_->files();
+  std::map<std::pair<int, size_t>, size_t> nbytes;
+  for (auto& kv : st_->all()) nbytes[{kv.second.file, kv.second.file_offset}] = kv.second.nbytes;
+  auto fileOf = [&](id<MTLBuffer> b) {
+    for (size_t i = 0; i < fileBufs_.size(); i++)
+      if (b && fileBufs_[i] == b) return (int)i;
+    return -1;
+  };
+  auto len = [&](id<MTLBuffer> b, size_t off, int* file) {
+    int f = fileOf(b);
+    FQ_CHECK(f >= 0, "expert cache: expert tensor not in a shard\n");
+    auto it = nbytes.find({f, off});
+    FQ_CHECK(it != nbytes.end(), "expert cache: no tensor at file %d offset %zu\n", f, off);
+    *file = f;
+    return it->second;
+  };
+  {
+    int f;
+    for (int i = 0; i < 3; i++) {
+      Lin& x = i == 0 ? L_[0].moe.gate[0] : i == 1 ? L_[0].moe.up[0] : L_[0].moe.down[0];
+      xcLen_[i] = len(x.w, x.wOff, &f);
+      xcSLen_[i] = len(x.s, x.sOff, &f);
+    }
+  }
+  const size_t sper = xcSLen_[0] + xcSLen_[1] + xcSLen_[2];
+  xcScales_ = [dev_ newBufferWithLength:(size_t)NL * E * sper options:MTLResourceStorageModeShared];
+  owned_.push_back(xcScales_);
+  xcSrc_.resize((size_t)NL * E);
+  for (int l = 0; l < NL; l++)
+    for (int e = 0; e < E; e++) {
+      Lin* q[3] = {&L_[l].moe.gate[e], &L_[l].moe.up[e], &L_[l].moe.down[e]};
+      ExpSrc& src = xcSrc_[(size_t)l * E + e];
+      size_t so = ((size_t)l * E + e) * sper;
+      for (int i = 0; i < 3; i++) {
+        int f;
+        FQ_CHECK(len(q[i]->w, q[i]->wOff, &f) == xcLen_[i] && len(q[i]->s, q[i]->sOff, &f) == xcSLen_[i],
+                 "expert cache: experts differ in size\n");
+        src.off[i] = q[i]->wOff;
+        len(q[i]->w, q[i]->wOff, &src.file[i]);
+        memcpy((uint8_t*)xcScales_.contents + so, (const uint8_t*)files[f].base + q[i]->sOff, xcSLen_[i]);
+        q[i]->w = nil;
+        q[i]->wOff = 0;
+        q[i]->s = xcScales_;
+        q[i]->sOff = so;
+        so += xcSLen_[i];
+      }
+    }
+  xcRel_[0] = 0;
+  xcRel_[1] = xcLen_[0];
+  xcRel_[2] = xcLen_[0] + xcLen_[1];
+  const size_t pg = (size_t)getpagesize();
+  xcStride_ = (xcRel_[2] + xcLen_[2] + pg - 1) / pg * pg;
+  xcSlots_ = (int)std::min<double>((double)NL * E, gb * 1e9 / xcStride_);
+  FQ_CHECK(xcSlots_ >= E, "--expert-cache %.1f GB holds %d experts; one layer needs up to %d (%.2f GB)\n", gb,
+           xcSlots_, E, (double)E * xcStride_ / 1e9);
+  // slots in ~1 GB buffers of anonymous memory, committed only as slots are filled
+  xcPerBuf_ = std::max<int>(1, (int)(((size_t)1 << 30) / xcStride_));
+  for (int s0 = 0; s0 < xcSlots_; s0 += xcPerBuf_) {
+    size_t bytes = (size_t)std::min(xcPerBuf_, xcSlots_ - s0) * xcStride_;
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    FQ_CHECK(p != MAP_FAILED, "expert cache: mmap of %zu bytes failed\n", bytes);
+    id<MTLBuffer> b = [dev_ newBufferWithBytesNoCopy:p length:bytes options:MTLResourceStorageModeShared
+                                         deallocator:^(void* q, NSUInteger n) { munmap(q, n); }];
+    FQ_CHECK(b, "expert cache: newBufferWithBytesNoCopy failed\n");
+    xcBufs_.push_back(b);
+  }
+  for (auto& f : files) {
+    int fd = open(f.path.c_str(), O_RDONLY);
+    FQ_CHECK(fd >= 0, "cannot open %s\n", f.path.c_str());
+    fcntl(fd, F_NOCACHE, 1);
+    xcFd_.push_back(fd);
+  }
+  xcIo_ = std::make_unique<IoPool>(16);
+  xcOpenFile(dir);
+  xcSlotOf_.assign((size_t)NL * E, -1);
+  xcOwner_.assign(xcSlots_, -1);
+  xcTick_.assign(xcSlots_, 0);
+  xcPred_.assign(xcSlots_, 0);
+  xcPin_.assign(NL, 0);
+  xcCnt_.assign(NL, 0);
+  xcMissL_.assign(NL, 0);
+  for (auto& L : L_) memset(L.moe.table.contents, 0, (size_t)E * sizeof(ExpertPtrs));
+  xcEv_ = [dev_ newSharedEvent];
+  xc_ = true;
+  if (getenv("FQ_XC_PRELOAD")) {  // testing: fill the pool layer by layer at load
+    std::vector<int> all(E);
+    for (int e = 0; e < E; e++) all[e] = e;
+    for (int l = 0; l < NL && (l + 1) * E <= xcSlots_; l++) ensureExperts(l, all.data(), E);
+    xcHits_ = xcLoads_ = 0;
+    xcLoadT_ = 0;
+  }
+  if (opt_.verbose)
+    fprintf(stderr, "[fq-metal] expert cache: %d of %d experts (%.1f GB of %.1f GB), %.2f MB each, read from %s\n",
+            xcSlots_, NL * E, (double)xcSlots_ * xcStride_ / 1e9, (double)NL * E * xcStride_ / 1e9, xcStride_ / 1e6,
+            xcFileFd_ >= 0 ? xcFilePath_.c_str() : "the model shards");
+}
+
+void MetalModel::xcPoint(int layer, int e, int slot) {
+  MoW& m = L_[layer].moe;
+  id<MTLBuffer> b = xcBufs_[slot / xcPerBuf_];
+  size_t base = (size_t)(slot % xcPerBuf_) * xcStride_;
+  Lin* q[3] = {&m.gate[e], &m.up[e], &m.down[e]};
+  uint64_t a[3], sa[3];
+  for (int i = 0; i < 3; i++) {
+    q[i]->w = b;
+    q[i]->wOff = base + xcRel_[i];
+    a[i] = (uint64_t)b.gpuAddress + q[i]->wOff;
+    sa[i] = (uint64_t)xcScales_.gpuAddress + q[i]->sOff;
+  }
+  ((ExpertPtrs*)m.table.contents)[e] = {a[0], sa[0], a[1], sa[1], a[2], sa[2]};
+}
+
+void MetalModel::xcRead(int key, int part, uint8_t* dst) {
+  if (xcFileFd_ < 0) return xcReadSrc(xcSrc_[key], part, dst);
+  int fd = xcFileFd_;
+  size_t len = xcLen_[part], off = (size_t)key * xcStride_ + xcRel_[part];
+  while (len) {
+    ssize_t r = pread(fd, dst, len, (off_t)off);
+    FQ_CHECK(r > 0, "expert cache: read of %s failed\n", xcFilePath_.c_str());
+    dst += r; off += r; len -= r;
+  }
+}
+
+void MetalModel::xcReadSrc(const ExpSrc& src, int part, uint8_t* dst) {
+  int fd = xcFd_[src.file[part]];
+  size_t len = xcLen_[part], off = src.off[part];
+  while (len) {
+    ssize_t r = pread(fd, dst, len, (off_t)off);
+    FQ_CHECK(r > 0, "expert cache: read of shard %d failed\n", src.file[part]);
+    dst += r; off += r; len -= r;
+  }
+}
+
+void MetalModel::xcAssign(const std::vector<int>& keys, uint64_t protect, uint64_t st, bool mru) {
+  xcCand_.clear();
+  for (int s = 0; s < xcSlots_; s++)
+    if (xcTick_[s] < protect) xcCand_.push_back(s);
+  const size_t m = keys.size();
+  FQ_CHECK(xcCand_.size() >= m, "expert cache: %zu experts needed at once, pool has %d slots\n", m, xcSlots_);
+  auto first = [&](int a, int b) {
+    bool fa = xcOwner_[a] < 0, fb = xcOwner_[b] < 0;  // free slots first
+    if (fa != fb) return fa;
+    return mru ? xcTick_[a] > xcTick_[b] : xcTick_[a] < xcTick_[b];
+  };
+  std::nth_element(xcCand_.begin(), xcCand_.begin() + (m - 1), xcCand_.end(), first);
+  const int E = c_.n_experts;
+  for (size_t j = 0; j < m; j++) {
+    int s = xcCand_[j];
+    if (xcOwner_[s] >= 0) { xcSlotOf_[xcOwner_[s]] = -1; xcCnt_[xcOwner_[s] / E]--; }
+    else xcFilled_++;
+    xcOwner_[s] = keys[j];
+    xcSlotOf_[keys[j]] = s;
+    xcCnt_[keys[j] / E]++;
+    xcTick_[s] = xcPin_[keys[j] / E] ? kPinned : st;
+  }
+}
+
+void MetalModel::ensureExperts(int layer, const int* ids, int n) {
+  if (!xc_) return;
+  xcWaitPrefetch();
+  const int E = c_.n_experts;
+  const uint64_t st = ++xcStamp_;
+  xcMiss_.clear();
+  for (int i = 0; i < n; i++) {
+    int e = ids[i];
+    if (e < 0 || e >= E) continue;
+    int key = layer * E + e, s = xcSlotOf_[key];
+    if (s >= 0) {
+      if (xcTick_[s] != st) { if (xcTick_[s] != kPinned) xcTick_[s] = st; xcHits_++; }
+      if (xcPred_[s]) { xcPred_[s] = 0; xcPredHit_++; }
+    } else if (s == -1) {
+      xcSlotOf_[key] = -2;  // pending in this call
+      xcMiss_.push_back(key);
+    }
+  }
+  // victims: least recently used for decode-sized calls; most recently used for big (prefill) calls, whose
+  // layer-after-layer sweep over all experts would otherwise evict everything (LRU on a cyclic pattern larger than
+  // the pool misses every time)
+  const bool bulk = n > 64;
+  if (!xcMiss_.empty()) {
+    xcAssign(xcMiss_, st, st, bulk);
+    for (int key : xcMiss_) xcPred_[xcSlotOf_[key]] = 0;
+    double t0 = now_s();
+    // one task per weight tensor (1 MB each): the reads of one expert run in parallel (SSD queue depth); own pool,
+    // not io_, whose threads may be blocked in n-gram table reads
+    xcIo_->parallel_for((int)xcMiss_.size() * 3, [&](int jt) {
+      int key = xcMiss_[jt / 3], i = jt % 3, s = xcSlotOf_[key];
+      xcRead(key, i, (uint8_t*)xcBufs_[s / xcPerBuf_].contents + (size_t)(s % xcPerBuf_) * xcStride_ + xcRel_[i]);
+    });
+    xcLoadT_ += now_s() - t0;
+    xcLoads_ += (long)xcMiss_.size();
+    for (int key : xcMiss_) xcPoint(key / E, key % E, xcSlotOf_[key]);
+  }
+  // prefill-sized call: nearly every expert of the next layer will be needed too
+  if (!bulk && !xcPinChosen_) {
+    xcMissL_[layer] += (double)xcMiss_.size();
+    if (++xcDecCalls_ >= 4096) xcChoosePins();
+  }
+  if (bulk && n * 4 >= E && layer + 1 < (int)L_.size()) xcPrefetch(layer + 1, st);
+}
+
+void MetalModel::xcPrefetch(int layer, uint64_t protect) {
+  const int E = c_.n_experts;
+  xcWaitPrefetch();  // the reader iterates xcPfKeys_
+  xcPfKeys_.clear();
+  if (xcPin_[layer] && xcCnt_[layer] >= E) return;
+  for (int e = 0; e < E; e++) {
+    int key = layer * E + e;
+    if (xcSlotOf_[key] == -1) { xcSlotOf_[key] = -2; xcPfKeys_.push_back(key); }
+  }
+  // the slots of the layer the GPU is about to run (tick >= protect) stay; most recently used of the rest go
+  xcLaunch(protect, true);
+}
+
+void MetalModel::xcPrefetchIds(int layer, const int* ids, int n) {
+  const int E = c_.n_experts;
+  xcWaitPrefetch();  // a bulk ensureExperts may have just started reading the whole layer; the reader iterates xcPfKeys_
+  xcPfKeys_.clear();
+  for (int i = 0; i < n; i++) {
+    int e = ids[i];
+    if (e < 0 || e >= E) continue;
+    int key = layer * E + e;
+    if (xcSlotOf_[key] == -1) { xcSlotOf_[key] = -2; xcPfKeys_.push_back(key); }
+  }
+  xcAddFill(12);
+  // protect the layer that was just served (its stamp is the current one): the GPU runs it next
+  xcLaunch(xcStamp_, false);
+}
+
+void MetalModel::xcAddFill(int max) {
+  if (!xcPinF_) return;
+  const int E = c_.n_experts;
+  for (int l = 0; l < (int)xcPin_.size() && max > 0; l++) {
+    if (!xcPin_[l] || xcCnt_[l] >= E) continue;
+    for (int e = 0; e < E && max > 0; e++) {
+      int key = l * E + e;
+      if (xcSlotOf_[key] == -1) { xcSlotOf_[key] = -2; xcPfKeys_.push_back(key); max--; }
+    }
+  }
+}
+
+void MetalModel::xcChoosePins() {
+  xcPinChosen_ = true;
+  const int E = c_.n_experts, NL = (int)L_.size();
+  int F = (int)std::floor((xcSlots_ - 0.5 * NL * E) / (0.5 * E));
+  if (const char* v = getenv("FQ_XC_PIN")) F = atoi(v);
+  F = std::max(0, std::min(F, NL - 1));
+  if (F * E > xcSlots_ - 2 * E) F = std::max(0, xcSlots_ / E - 2);
+  std::vector<int> order(NL);
+  for (int l = 0; l < NL; l++) order[l] = l;
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return xcMissL_[a] > xcMissL_[b]; });
+  for (int i = 0; i < F; i++) xcPin_[order[i]] = 1;
+  for (int s = 0; s < xcSlots_; s++)
+    if (xcOwner_[s] >= 0 && xcPin_[xcOwner_[s] / E]) xcTick_[s] = kPinned;
+  xcPinF_ = F;
+  if (opt_.verbose && F) {
+    std::string ls;
+    for (int i = 0; i < F; i++) ls += (i ? "," : "") + std::to_string(order[i]);
+    fprintf(stderr, "[fq-metal] expert cache: pinning %d layers (%s), filled in the background\n", F, ls.c_str());
+  }
+}
+
+void MetalModel::xcLaunch(uint64_t protect, bool mru) {
+  if (xcPfKeys_.empty()) return;
+  const int E = c_.n_experts;
+  xcAssign(xcPfKeys_, protect, ++xcStamp_, mru);
+  for (int key : xcPfKeys_) {
+    xcPoint(key / E, key % E, xcSlotOf_[key]);  // read by the GPU only after the wait
+    xcPred_[xcSlotOf_[key]] = !mru;
+  }
+  xcPfLoads_ += (long)xcPfKeys_.size();
+  xcLoads_ += (long)xcPfKeys_.size();
+  xcPf_ = std::async(std::launch::async, [this] {
+    xcIo_->parallel_for((int)xcPfKeys_.size() * 3, [&](int jt) {
+      int key = xcPfKeys_[jt / 3], i = jt % 3, s = xcSlotOf_[key];
+      xcRead(key, i, (uint8_t*)xcBufs_[s / xcPerBuf_].contents + (size_t)(s % xcPerBuf_) * xcStride_ + xcRel_[i]);
+    });
+  });
+}
+
+void MetalModel::xcOpenFile(const std::string& dirOpt) {
+  const int E = c_.n_experts;
+  // the file covers the main layers and the MTP layer (index n_layers) whether or not this run loads the MTP head,
+  // so runs with and without it share the file; sources found by tensor name
+  const bool mtp = st_->has("mtp.layers.0.mlp.experts.0.gate_proj.weight");
+  const int NF = c_.n_layers + (mtp ? 1 : 0);
+  FQ_CHECK(NF >= (int)L_.size(), "expert cache: unexpected layer count\n");
+  std::vector<ExpSrc> src((size_t)NF * E);
+  static const char* part[3] = {"gate_proj", "up_proj", "down_proj"};
+  for (int l = 0; l < NF; l++)
+    for (int e = 0; e < E; e++)
+      for (int i = 0; i < 3; i++) {
+        std::string n = (l < c_.n_layers ? "model.language_model.layers." + std::to_string(l) : std::string("mtp.layers.0")) +
+                        ".mlp.experts." + std::to_string(e) + "." + part[i] + ".weight";
+        auto& t = st_->get(n);
+        FQ_CHECK(t.nbytes == xcLen_[i], "expert cache: %s has an unexpected size\n", n.c_str());
+        src[(size_t)l * E + e].file[i] = t.file;
+        src[(size_t)l * E + e].off[i] = t.file_offset;
+      }
+  std::string dir = dirOpt;
+  if (dir == "none") return;
+  if (dir.empty()) {
+    const char* home = getenv("HOME");
+    if (!home) return;
+    dir = std::string(home) + "/Library/Caches/fastqwen";
+  }
+  mkdir(dir.c_str(), 0755);
+  // name: hash of the expert layout and the shards (path, size, mtime)
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&](const void* p, size_t n) {
+    for (size_t i = 0; i < n; i++) { h ^= ((const uint8_t*)p)[i]; h *= 1099511628211ull; }
+  };
+  for (auto& f : st_->files()) {
+    struct stat sb;
+    stat(f.path.c_str(), &sb);
+    mix(f.path.data(), f.path.size());
+    mix(&sb.st_size, sizeof sb.st_size);
+    mix(&sb.st_mtimespec.tv_sec, sizeof sb.st_mtimespec.tv_sec);
+  }
+  int64_t dims[] = {NF, E, (int64_t)xcStride_, (int64_t)xcRel_[1], (int64_t)xcRel_[2], (int64_t)xcLen_[2]};
+  mix(dims, sizeof dims);
+  for (auto& x : src) mix(&x, sizeof x);
+  char name[64];
+  snprintf(name, sizeof name, "/experts-%016llx.bin", (unsigned long long)h);
+  std::string path = dir + name;
+  const size_t need = (size_t)NF * E * xcStride_;
+  struct stat sb;
+  if (stat(path.c_str(), &sb) != 0 || (size_t)sb.st_size != need) {
+    struct statfs fs;
+    if (statfs(dir.c_str(), &fs) != 0 || (double)fs.f_bavail * fs.f_bsize < need + 4e9) {
+      fprintf(stderr, "[fq-metal] expert cache: not enough free space in %s for the %.1f GB expert file; reading "
+              "experts from the model shards\n", dir.c_str(), need / 1e9);
+      return;
+    }
+    fprintf(stderr, "[fq-metal] expert cache: writing the expert weights to %s (%.1f GB, once)...\n", path.c_str(),
+            need / 1e9);
+    double t0 = now_s();
+    std::string tmp = path + ".tmp";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    FQ_CHECK(fd >= 0, "cannot create %s\n", tmp.c_str());
+    fcntl(fd, F_NOCACHE, 1);
+    FQ_CHECK(ftruncate(fd, (off_t)need) == 0, "cannot size %s\n", tmp.c_str());
+    std::atomic<int> done{0};
+    const int total = NF * E;
+    io_->parallel_for(total, [&](int key) {
+      uint8_t* b = nullptr;
+      FQ_CHECK(posix_memalign((void**)&b, 16384, xcStride_) == 0, "out of memory\n");
+      memset(b, 0, xcStride_);
+      for (int i = 0; i < 3; i++) xcReadSrc(src[key], i, b + xcRel_[i]);
+      size_t left = xcStride_, off = (size_t)key * xcStride_;
+      for (uint8_t* p = b; left;) {
+        ssize_t w = pwrite(fd, p, left, (off_t)off);
+        FQ_CHECK(w > 0, "write to %s failed\n", tmp.c_str());
+        p += w; off += w; left -= w;
+      }
+      free(b);
+      int d = ++done;
+      if (d % (total / 10) == 0) fprintf(stderr, "[fq-metal] expert cache: %d%%\n", (int)(100.0 * d / total + 0.5));
+    });
+    FQ_CHECK(fsync(fd) == 0 && close(fd) == 0, "cannot write %s\n", tmp.c_str());
+    FQ_CHECK(rename(tmp.c_str(), path.c_str()) == 0, "cannot rename %s\n", tmp.c_str());
+    fprintf(stderr, "[fq-metal] expert cache: file written in %.1fs\n", now_s() - t0);
+  }
+  xcFileFd_ = open(path.c_str(), O_RDONLY);
+  FQ_CHECK(xcFileFd_ >= 0, "cannot open %s\n", path.c_str());
+  fcntl(xcFileFd_, F_NOCACHE, 1);
+  xcFilePath_ = path;
+}
+
 MemInfo MetalModel::mem_info(bool residency) const {
   MemInfo m;
   size_t files = 0;
@@ -799,19 +1429,24 @@ MemInfo MetalModel::mem_info(bool residency) const {
     // sampled: blocks of 256 pages out of every 4096 (1/16 of the pages), extrapolated
     const size_t blk = 256, stride = 4096;
     vec.resize(blk);
-    for (size_t i = 0; i < st_->files().size(); i++) {
-      auto& f = st_->files()[i];
-      size_t np = (f.mapped + pg - 1) / pg, seen = 0, res = 0;
+    auto resident = [&](const uint8_t* base, size_t bytes) {
+      size_t np = (bytes + pg - 1) / pg, seen = 0, res = 0;
       for (size_t p0 = 0; p0 < np; p0 += stride) {
         size_t n = std::min(blk, np - p0);
-        size_t len = std::min(n * pg, f.mapped - p0 * pg);
-        if (mincore((char*)f.base + p0 * pg, len, vec.data()) != 0) continue;
+        size_t len = std::min(n * pg, bytes - p0 * pg);
+        if (mincore((char*)base + p0 * pg, len, vec.data()) != 0) continue;
         for (size_t k = 0; k < n; k++) res += vec[k] & 1;
         seen += n;
       }
-      size_t est = seen ? (size_t)((double)res / seen * f.mapped) : 0;
-      (fileBufs_[i] ? m.weights_gpu_resident : m.weights_cpu_resident) += est;
+      return seen ? (size_t)((double)res / seen * bytes) : 0;
+    };
+    size_t all = 0;
+    for (size_t i = 0; i < st_->files().size(); i++) {
+      auto& f = st_->files()[i];
+      all += resident(f.base, f.mapped);
+      for (const Seg& sg : segs_[i]) m.weights_gpu_resident += resident(f.base + sg.lo, sg.hi - sg.lo);
     }
+    m.weights_cpu_resident = all > m.weights_gpu_resident ? all - m.weights_gpu_resident : 0;
   }
   for (id<MTLBuffer> b : gpuBufs_) m.weights_gpu += b.length;
   m.weights_cpu = files > m.weights_gpu ? files - m.weights_gpu : 0;
@@ -832,6 +1467,13 @@ MemInfo MetalModel::mem_info(bool residency) const {
   for (const Snap& sn : snaps_) m.state += sum(sn.linS) + sum(sn.linConv) + sum(sn.ple) + (sn.H ? sn.H.length : 0);
   size_t known = m.weights_requant + (m.kv_capacity - lazyBytes_) + m.state;  // lazy KV buffers are not in allocd_
   m.other = allocd_ > known ? allocd_ - known : 0;
+  if (xc_) {
+    m.expert_cache = (size_t)xcFilled_ * xcStride_;
+    m.expert_cache_cap = (size_t)xcSlots_ * xcStride_;
+    m.expert_hits = xcHits_;
+    m.expert_loads = xcLoads_;
+    m.expert_load_s = xcLoadT_;
+  }
   m.gpu_allocated = dev_.currentAllocatedSize;
   m.gpu_budget = dev_.recommendedMaxWorkingSetSize;
   return m;
@@ -1114,7 +1756,20 @@ void MetalModel::sharedExpert(const Enc& e, const MoW& m, int T, bool withRouter
 }
 
 // T <= 4 tokens, routing on the GPU (no CPU sync)
-void MetalModel::moeDecode(const Enc& e, const MoW& m, int T) {
+// expert cache: the next MoE layer's router applied to this layer's MoE input; its top-k (bIdsP) is read at the sync
+// and prefetched. Returns the number of predicted entries.
+int MetalModel::xcPredictEnc(const Enc& e, int T) {
+  const Config& c = c_;
+  if (!xc_ || !xcPredict_ || moeLayer_ + 1 >= (int)L_.size() || xcSyncFree(moeLayer_ + 1)) return 0;
+  if (T * (c.top_k + 1) > 64) return 0;  // bulk call (ensureExperts reads the whole next layer anyway)
+  linear(e, L_[moeLayer_ + 1].moe.router, bMixed, 0, bLogitsP, 0, T);
+  e.buf(bLogitsP, 0, 0); e.buf(bIdsP, 0, 1); e.buf(bWtsP, 0, 2); e.u32(c.n_experts, 3); e.u32(c.top_k, 4);
+  e.u32(0, 5); e.buf(bSGate, 0, 6); e.u32(0xFFFFFFFFu, 7);
+  e.run("router_topk", T, 256);
+  return T * c.top_k;
+}
+
+void MetalModel::moeDecode(__strong id<MTLCommandBuffer>& cb, Enc& e, const MoW& m, int T) {
   const Config& c = c_;
   if (sharedSlot_) {  // router + shared gate -> top-k (+ shared slot) -> gate_up(K+1) -> down(K+1): 5 dispatches
     e.group();
@@ -1124,6 +1779,7 @@ void MetalModel::moeDecode(const Enc& e, const MoW& m, int T) {
     e.buf(bLogitsE, 0, 0); e.buf(bIds, 0, 1); e.buf(bWts, 0, 2); e.u32(c.n_experts, 3); e.u32(c.top_k, 4);
     e.u32(c.norm_topk ? 1 : 0, 5); e.buf(bSGate, 0, 6); e.u32(c.n_experts, 7);
     e.run("router_topk", T, 256);
+    if (xc_ && !xcSyncFree(moeLayer_)) xcSync(cb, e, T * (c.top_k + 1), xcPredictEnc(e, T));
     MoeArgs a{(uint32_t)c.hidden, (uint32_t)c.moe_inter, (uint32_t)c.top_k + 1, (uint32_t)m.gate[0].scols,
               (uint32_t)m.down[0].scols, 0, (uint32_t)T};
     e.buf(m.table, 0, 0); e.buf(bIds, 0, 1); e.buf(bMixed, 0, 2); e.buf(bMoeH, 0, 3); e.bytes(a, 4);
@@ -1133,6 +1789,7 @@ void MetalModel::moeDecode(const Enc& e, const MoW& m, int T) {
     return;
   }
   sharedExpert(e, m, T, true);  // also router logits + top-k
+  if (xc_ && !xcSyncFree(moeLayer_)) xcSync(cb, e, T * c.top_k, xcPredictEnc(e, T));
   MoeArgs a{(uint32_t)c.hidden, (uint32_t)c.moe_inter, (uint32_t)c.top_k, (uint32_t)m.gate[0].scols,
             (uint32_t)m.down[0].scols, 1, (uint32_t)T};
   e.group();
@@ -1175,6 +1832,20 @@ void MetalModel::moePrefill(__strong id<MTLCommandBuffer>& cb, Enc& e, const MoW
       ci[k] = bi; cw[k] = bv / sum; ws += cw[k]; p[bi] = -2;
     }
     for (int k = 0; k < K; k++) toks[ci[k]].push_back({t, c.norm_topk ? cw[k] / ws : cw[k], k});
+    if (expLog_) { logIds_.insert(logIds_.end(), ci, ci + K); logW_.insert(logW_.end(), cw, cw + K); }
+  }
+  if (xc_) {
+    std::vector<int> used;
+    for (int ex = 0; ex < E; ex++)
+      if (!toks[ex].empty()) used.push_back(ex);
+    ensureExperts(moeLayer_, used.data(), (int)used.size());
+  }
+  if (expLog_) {
+    int32_t hdr[2] = {moeLayer_, T};
+    std::vector<uint8_t> ids(logIds_.begin(), logIds_.end());
+    fwrite(hdr, 4, 2, expLog_); fwrite(ids.data(), 1, ids.size(), expLog_); fwrite(logW_.data(), 4, logW_.size(), expLog_);
+    fflush(expLog_);
+    logIds_.clear(); logW_.clear();
   }
   e = begin(cb);
   if (moeGrouped_) {
@@ -1358,11 +2029,11 @@ void MetalModel::ple(const Enc& e, int l, const PleW& p, int T) {
 // one MTP-head layer over T rows: H rows [hrow0, hrow0+T) of bHmIn (main-model H at positions pos0..) combined with
 // the embeddings of the next tokens; leaves the MTP H in bH
 void MetalModel::mtpLayer(__strong id<MTLCommandBuffer>& cb, Enc& e, id<MTLBuffer> hbuf, int hrow0, int T,
-                          id<MTLBuffer> tok, size_t tokOff, int pos0) {
+                          size_t embOff, int pos0) {
   const Config& c = c_;
   int hs = c.hidden, hc = c.hc, W = hs * hc, l = c.n_layers;
   const LayW& L = L_[l];
-  e.buf(embedBuf_, embedOff_, 0); e.buf(tok, tokOff, 1); e.buf(bXe, 0, 2); e.u32(hs, 3); e.u32(1, 4); e.u32(T * hs, 5);
+  e.buf(bEmb_, embOff, 0); e.buf(bIota_, 0, 1); e.buf(bXe, 0, 2); e.u32(hs, 3); e.u32(1, 4); e.u32(T * hs, 5);
   e.elems("embed", (long)T * hs);
   e.group();
   rmsGroup(e, bXe, normEmb_, bXe, T, hs, 1);
@@ -1378,7 +2049,8 @@ void MetalModel::mtpLayer(__strong id<MTLCommandBuffer>& cb, Enc& e, id<MTLBuffe
   attention(e, l, T, pos0);
   inject(e, T);
   gatedResidual(e, L.mlpHC, 0, T);
-  if (T <= moeDecT_) moeDecode(e, L.moe, T);
+  moeLayer_ = l;
+  if (T <= moeDecT_) moeDecode(cb, e, L.moe, T);
   else moePrefill(cb, e, L.moe, T);
   inject(e, T);
 }
@@ -1518,12 +2190,14 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
   FQ_CHECK(T > 0 && T <= opt_.max_chunk, "chunk too large (%d > %d)\n", T, opt_.max_chunk);
   FQ_CHECK((int)hist_.size() + T <= opt_.max_context, "context overflow (raise --ctx)\n");
   @autoreleasepool {
-    double tRun0 = now_s(), tEnc = 0;
+    double tRun0 = now_s(), tEnc = 0, load0 = xcLoadT_;
+    long loads0 = xcLoads_;
     int pos0 = (int)hist_.size();
     long W = (long)c.hc * c.hidden;
     hist_.insert(hist_.end(), ids, ids + T);
     auto tk = (uint32_t*)bTok.contents;
     for (int i = 0; i < T; i++) tk[i] = realTok(ids[i]);
+    const size_t embMain = stageEmbed(tk, T, 0);
     fillRope(pos0, T);
     id<MTLCommandBuffer> cb;
     Enc e = begin(cb);
@@ -1535,7 +2209,7 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
       if (k > 0 && k <= kFusedT) {
         auto mt = (uint32_t*)bMtpTok.contents;
         for (int i = 0; i < k; i++) mt[i] = realTok(hist_[mtpPos_ + 1 + i]);
-        mtpLayer(cb, e, bHmIn, mtpRow_, k, bMtpTok, 0, mtpPos_);
+        mtpLayer(cb, e, bHmIn, mtpRow_, k, stageEmbed(mt, k, 1), mtpPos_);
       }
     }
     if (mtpOn_ && hlastRow_ > 0) {  // bHmIn row 0 = H of the token before this chunk
@@ -1543,7 +2217,7 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
       e.elems("copy_f32", W);
     }
     long n = (long)T * W;
-    e.buf(embedBuf_, embedOff_, 0); e.buf(bTok, 0, 1); e.buf(bH, 0, 2); e.u32(c.hidden, 3); e.u32(c.hc, 4);
+    e.buf(bEmb_, embMain, 0); e.buf(bIota_, 0, 1); e.buf(bH, 0, 2); e.u32(c.hidden, 3); e.u32(c.hc, 4);
     e.u32(n, 5);
     e.elems("embed", n);
     {  // image tokens: embeddings from the vision tower instead of the token table
@@ -1575,7 +2249,8 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
       inject(e, T);
       gatedResidual(e, L.mlpHC, 0, T);
       if (P) split(cb, e, "hc_mix");
-      if (T <= moeDecT_) moeDecode(e, L.moe, T);
+      moeLayer_ = l;
+      if (T <= moeDecT_) moeDecode(cb, e, L.moe, T);
       else moePrefill(cb, e, L.moe, T);
       if (P) split(cb, e, "moe");
       inject(e, T);
@@ -1592,7 +2267,7 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
     if (mtpOn_ && mtpFeed) {
       // MTP rows whose next token is already known: (H_{p-1}, x_p) for p = pos0..pos0+T-1 (p >= 1)
       int j0 = pos0 == 0 ? 1 : 0;
-      if (T - j0 > 0) mtpLayer(cb, e, bHmIn, j0, T - j0, bTok, (size_t)j0 * 4, pos0 + j0 - 1);
+      if (T - j0 > 0) mtpLayer(cb, e, bHmIn, j0, T - j0, embMain + (size_t)j0 * c.hidden * 2, pos0 + j0 - 1);
       if (mtpEval_ && T - j0 > 0 && T - j0 <= logitRows_) {  // FQ_MTP_EVAL: teacher-forced draft accuracy
         gatedResidual(e, mtpMix_, 0, T - j0);
         linear(e, lmHead_, bMixed, 0, bLogits, (size_t)c.vocab * 4, T - j0);
@@ -1609,7 +2284,10 @@ void MetalModel::run(const int* ids, int T, std::vector<float>& logits, bool all
     wait(cb);
     if (prof_ && !profPre_ && T == 1) profT_["lm_head"] += cb.GPUEndTime - cb.GPUStartTime;
     if (profPre_ && T > kFusedT) profT_["lm_head"] += now_s() - profLast_;
-    if (timing_ && T <= 4) { tGpu_ += cb.GPUEndTime - cb.GPUStartTime; tWall_ += now_s() - tRun0; tEnc_ += tEnc - tRun0; nRun_++; }
+    if (timing_ && T <= 4) {
+      tGpu_ += cb.GPUEndTime - cb.GPUStartTime; tWall_ += now_s() - tRun0; tEnc_ += tEnc - tRun0; nRun_++;
+      tLoad_ += xcLoadT_ - load0; nLoad_ += xcLoads_ - loads0; nLoadRun_ += xcLoads_ > loads0;
+    }
     const float* lp = (const float*)bLogits.contents;
     logits.assign(lp, lp + (size_t)To * c.vocab);
     for (int r = 0; r < evalN_; r++) {  // row r: position pos0+j0+r-1, next token ids[j0+r] -> predicts ids[j0+r+1]
@@ -1641,10 +2319,10 @@ int MetalModel::mtp_draft(const int* toks, int n, int* drafts, int k, float p_mi
       int rows = j == 0 ? n : 1;
       if (j == 0) {
         for (int i = 0; i < n; i++) tk[i] = realTok(toks[i]);
-        mtpLayer(cb, e, bHmIn, mtpRow_, n, bMtpTok, 0, mtpPos_);
+        mtpLayer(cb, e, bHmIn, mtpRow_, n, stageEmbed(tk, n, 1), mtpPos_);
       } else {
         tk[0] = drafts[j - 1];
-        mtpLayer(cb, e, bMtpH, 0, 1, bMtpTok, 0, mtpPos_ + n - 1 + j);
+        mtpLayer(cb, e, bMtpH, 0, 1, stageEmbed(tk, 1, 1), mtpPos_ + n - 1 + j);
       }
       if (j + 1 < k) {  // the MTP output state is the next row's hidden input
         e.buf(bH, (size_t)(rows - 1) * W * 4, 0); e.buf(bMtpH, 0, 1); e.u32((uint32_t)W, 2);

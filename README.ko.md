@@ -15,11 +15,11 @@ C++/Objective-C++와 Metal 커널로 처음부터 작성했다. 체크포인트�
 | 툴 호출 에이전트 루프 | 30회 연속 호출 30/30 정답, 약 19–21 s (프리픽스 캐시 적중 97%) |
 | 프롬프트 캐시 | 마지막 메시지 수정·재생성·분기 전환·중간에 끼어든 다른 요청 뒤에도 대화 캐시 재사용 |
 | 이미지 | GPU 비전 타워: 400토큰 이미지 인코딩 약 0.3 s, 1024토큰(기본 상한) 약 1.2 s, 다시 보낸 이미지는 프롬프트 캐시 적중 |
-| 메모리 | 프로세스 4.4 GB + mmap 가중치(GPU 38 GB, n-gram 테이블 17.9 GB는 SSD에서 필요한 부분만 읽음) |
+| 메모리 | 프로세스 4.4 GB + mmap 가중치(GPU 32 GB, n-gram 테이블 17.9 GB는 SSD에서 필요한 부분만 읽음) |
 
 ## 요구 사항
 
-- Apple Silicon Mac, 통합 메모리 64 GB 권장 (GPU에 매핑되는 가중치가 38 GB)
+- Apple Silicon Mac, 통합 메모리 64 GB 권장 (GPU에 매핑되는 가중치가 32 GB)
 - Metal 4를 지원하는 macOS(26 이상)에서 프리필이 가장 빠르다(텐서 연산 GEMM). 이전 버전은 자동으로 Metal 3.1 경로를 쓴다.
 - Xcode Command Line Tools, CMake ≥ 3.20
 - 디스크 56 GB (모델)
@@ -169,22 +169,46 @@ fastqwen serve -m Qwen4-35B-A3B-FP8 --vision-backend ane
 시작할 때와 요청마다 로그에 남고, `GET /memory`와 `run` 모드의 `/mem`으로 볼 수 있다.
 
 ```
-[fq] memory: weights 38.2 GB/38.2 GB GPU-mapped + 4.1 GB/17.9 GB CPU-mapped resident, 1.8 GB FP8 re-quantized | KV 0 KB/3.6 GB (ctx 0/65536) | states 252 MB | scratch 2.0 GB | process footprint 4.4 GB (peak 4.4 GB) | system: used 56.3 GB, file cache 6.7 GB, available 7.7 GB of 64.0 GB, pressure normal
+[fq] memory: weights 32.3 GB/32.3 GB GPU-mapped + 5.8 GB/23.7 GB CPU-mapped resident, 1.8 GB FP8 re-quantized | KV 0 KB/3.6 GB (ctx 0/65536) | states 252 MB | scratch 2.0 GB | process footprint 4.4 GB (peak 4.4 GB) | system: used 50.1 GB, file cache 12.6 GB, available 13.9 GB of 64.0 GB, pressure normal
 [fq] chat: prompt 5496 (cached 5475) 127.6 tok/s | gen 40 78.7 tok/s | draft accept 84.6%, 2.35 tok/step | length | mem: footprint 4.6 GB, KV 156 MB/3.6 GB, sys used 56.2 GB/64.0 GB
 ```
 
-- **weights**: mmap한 체크포인트 샤드. GPU에 매핑된 부분(38 GB)은 Metal이 상주시키므로 시스템 "used"에 들어간다.
+- **weights**: mmap한 체크포인트 샤드. GPU에 매핑된 부분(32 GB: 전문가, FP8 투영, 비전 타워)은 Metal이 상주시키므로 시스템 "used"에 들어간다. GPU가 읽는 텐서만 GPU에 매핑하며, 나머지(n-gram 테이블, 토큰 임베딩, FP8로 재양자화한 투영의 BF16 원본)는 실제로 읽은 페이지만 파일 캐시에 올라오고 메모리가 부족하면 OS가 회수한다.
   CPU가 읽는 PLE n-gram 테이블(17.9 GB)은 실제로 읽은 페이지만 파일 캐시에 올라오고, 메모리가 부족하면 OS가 비운다.
 - **KV**: 레인 × 컨텍스트 전체를 예약하지만 쓴 위치만 실제 메모리를 차지한다 (64k 토큰을 다 채우면 레인당 약 1.8 GB).
 - **footprint**: 프로세스에 귀속되는 메모리 = FP8 재양자화 사본 + 쓰인 KV + 상태(재귀 상태, 추측 디코딩 체크포인트, 캐시 스냅샷) + 스크래치.
 - **system**: Activity Monitor 기준 used / file cache / available과 메모리 압력.
 
-**메모리가 부족할 때.** GPU에 매핑된 38 GB 가중치는 wired 메모리가 아니라 파일 페이지다. 다른 앱이 나머지 RAM을
+**메모리가 부족할 때.** GPU에 매핑된 32 GB 가중치는 wired 메모리가 아니라 파일 페이지다. 다른 앱이 나머지 RAM을
 가져가면 macOS가 그중 일부를 내보내고, 그 페이지를 다시 올리지 못한 GPU 패스는 실패한다
 (`kIOGPUCommandBufferCallbackErrorOutOfMemory`). 그러면 서버는 엔진과 프롬프트 캐시를 리셋하고(메모리 줄과 함께
 `[fq] GPU error: ...`로 기록, `/metrics`의 `gpu_errors_total`), 아직 아무것도 보내지 않았으면 2초 뒤 요청을 한 번 다시
 시도하며, 아니면 그 요청만 503으로 실패시킨다(스트리밍이면 `error` 이벤트). 서버는 계속 동작한다. 64 GB Mac에서는 모델
 외에 ~8 GB의 여유(Activity Monitor 메모리 압력 녹색)를 남겨 두자.
+
+**메모리를 더 줄이기: `--expert-cache GB`.** 라우팅 전문가(FP8 32 GB)가 모델의 대부분이지만, 토큰 하나는 층마다
+256개 중 8개만 쓴다. `--expert-cache 24`로 실행하면 그중 24 GB만 메모리에 두고(LRU), 나머지는 router가 고를 때
+디스크에서 읽는다. 커널과 가중치가 같으므로 출력은 바뀌지 않는다(logits 비트 단위로 동일). 처음 실행할 때 전문가
+가중치를 `~/Library/Caches/fastqwen`에 복사해 두므로(33 GB, 약 30초; 위치는 `--expert-cache-dir`, `none`이면 모델
+샤드에서 직접 읽음) 모델이 외장 디스크에 있어도 캐시에 없는 전문가는 내장 SSD에서 3 MB 한 번으로 읽는다. M5 Pro,
+모델은 외장 USB SSD, `--draft mtp`, greedy로 같은 요청 8개(짧은 대화 3개, 37k 토큰 문서 질문, 다시 짧은 대화 4개)를
+연달아 측정한 값:
+
+| | 전문가 전부 메모리 | `--expert-cache 24` |
+|---|---|---|
+| 37k 토큰 프롬프트에서 메모리 (footprint + GPU 매핑) | 39.8 GB (5.1 + 34.7) | 30.9 GB (29.2 + 1.7) |
+| 모델 로드 | 25 s | 0.6 s |
+| prefill, 37k 토큰 | 36–39 s (970–1,040 tok/s) | 37 s (1,000–1,020 tok/s) |
+| prefill, 짧은 프롬프트 (40–48 토큰) | ~200 tok/s | ~55 tok/s |
+| 디코드, 짧은 대화 | 61–81 tok/s | 38–45 tok/s |
+| 37k 프롬프트 뒤 디코드 | 64–68 tok/s | 39 tok/s |
+| 출력 | | 동일 (답변 8개 모두 바이트 단위) |
+
+메모리를 약 9 GB 덜 쓰는 대신 디코드는 55–65% 속도이고, 긴 prefill은 그대로다.
+
+디코드는 MoE 층에서 GPU→CPU 왕복(CPU가 router가 고른 전문가를 올림, 한 번에 약 0.3 ms)과 캐시 미스 비용을 치른다.
+워밍업 뒤에는 층의 절반 정도를 고정(전문가 전부 보관)해 왕복을 건너뛰고, 다음 층이 고를 만한 전문가를 미리 읽는다.
+prefill 중에는 GPU가 현재 층을 계산하는 동안 다음 층 전문가를 미리 읽는다.
 
 ## 성능
 

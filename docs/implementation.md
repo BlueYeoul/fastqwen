@@ -343,6 +343,42 @@ token's 8 experts).
   (GEMV, fused HC ≤ 8, batched MoE), bit-identical to single-token decoding.
 - General chat (4 prompts, greedy): none 57.9 / depth 1 76.9 / depth 2 78.7 / depth 3 77.4 / depth 4 73.4 tok/s, all outputs identical.
 
+## Expert cache (`--expert-cache GB`)
+
+The routed experts are not mapped for the GPU. Their weights (gate, up, down: 3 x 1 MB FP8 per expert) live in a pool of
+fixed slots (anonymous memory in ~1 GB no-copy buffers, committed as slots fill); their block scales (768 B per expert,
+8 MB in all) stay in memory. Each layer's expert pointer table and the expert `Lin`s point into the pool.
+
+- **Decode / small chunks** (GPU routing, `moeDecode`): after `router_topk` the command buffer signals an `MTLSharedEvent`
+  and waits on it; the CPU (in `wait()` → `xcServe`) reads the picked ids, loads the missing experts, rewrites the
+  table entries and signals back. One round trip per MoE layer, the main cost of the mode: ~130 us in a
+  microbenchmark, ~300 us inside a decode step (with every expert resident, 40 syncs per step cost 31.7 ms against
+  17.9 ms with 2). A GPU kernel spinning on a CPU-written flag does not work (neither side sees the other's writes
+  inside a command buffer); a GPU-written memory flag is no faster than the event; an `MTLResidencySet` (on the queue
+  or on each command buffer) instead of per-encoder `useResources` was much slower.
+- **Next-layer prediction**: at each sync the GPU has also applied the next layer's router to this layer's MoE input
+  (`xcPredictEnc`, `bIdsP`); after signalling back, the CPU starts reading those experts in the background
+  (`xcPrefetchIds`). It halves the blocking loads of decode (`FQ_XC_NO_PREDICT=1` turns it off).
+- **Pinned layers**: after a warm-up of 4096 decode MoE calls the layers with the most misses are pinned: all 256
+  of their experts are kept (filled in the background, 12 per sync) and never evicted, and once complete their MoE runs
+  without the round trip. As many layers as leave half a layer's experts per other layer to the LRU part
+  (18–19 of 41 with 24 GB; `FQ_XC_PIN=N` sets the count). Simulated on routing traces, ranking by misses beat
+  first/evenly spaced/random layers; distinct experts per layer in decode are 219–253 of 256, so pinning trades a
+  few more misses in the other layers for ~45% fewer syncs.
+- **Prefill** (CPU routing, `moePrefill`): the chunk's experts are loaded before the layer's kernels are encoded, and
+  all experts of the next layer are read in the background (`xcPrefetch`, own thread pool) while the GPU runs this
+  one; on the internal SSD that hides the reads behind the compute.
+- **Eviction**: LRU for decode-sized calls; for prefill calls the most recently used go first, since a layer-by-layer
+  sweep over all experts larger than the pool would make LRU miss every time. Simulated on routing traces, LRU beat
+  LFU and decayed-frequency variants for decode.
+- **Expert file**: on first use the expert weights are copied into `experts-<hash>.bin` (slot-sized records, main
+  layers + MTP layer, 33 GB) in `--expert-cache-dir` (default `~/Library/Caches/fastqwen`); misses read it with
+  `F_NOCACHE`, three 1 MB reads in parallel. Measured: internal SSD 5 GB/s single-threaded, 13.5 GB/s with 3+ reads in
+  flight; the external USB SSD 0.9 GB/s, which made both decode misses and prefill reloads read-bound.
+- Routing statistics behind the design (`FQ_EXPERT_LOG`, 37k-token prompt + 1.7k decoded tokens): a 37k prompt uses
+  99.3% of the experts; one answer 53–73%; pruning the 10% least used would change 13–49% of (token, layer) routings,
+  so dropping experts is not an option; an LRU pool of 24 GB hits 98–99% of decode lookups.
+
 ## Validation
 
 - `ref/qwen4_ref.py`: full-sequence NumPy reference (`FP8_DENSE=main|all` emulates the FP8 re-quantization).
@@ -420,7 +456,11 @@ DeltaNet layers have a fixed-size state, and the 10 full-attention layers attend
 - RoPE uses `precise::sin/cos` (avoids fast-math range-reduction error at positions of 64k+).
 - Default prefill chunk 4096 (more reuse of the MoE expert weights).
 - The released checkpoint's tensors are only 8-byte aligned → weight vectors are loaded as two 8-byte halves (no speed
-  difference). The n-gram table shards (20 GB, CPU only) are not mapped for the GPU (41 GB GPU-mapped).
+  difference). The shards are wrapped whole while loading; after the FP8 re-quantization `compactWeights` rewraps only the
+  tensors the GPU still reads as page-aligned views of the same mappings (156 views, 34.7 GB instead of 41 GB),
+  repoints the weights and expert pointer tables at them and `madvise`s the dead BF16 sources away. The n-gram table
+  (20 GB) and the token embeddings (BF16, 1 GB: the rows of each pass are copied into a small staging buffer on the
+  CPU) are never mapped for the GPU.
 
 ### Decode optimizations (Metal)
 
@@ -439,7 +479,7 @@ DeltaNet layers have a fixed-size state, and the 10 full-attention layers attend
 
 | Variable | Effect |
 |---|---|
-| `FQ_TIMING=1` | Decode wall / encode / GPU time |
+| `FQ_TIMING=1` | Decode wall / encode / GPU time (+ expert loads and syncs with `--expert-cache`) |
 | `FQ_PROF=1` | GPU time per stage |
 | `FQ_PROF=prefill` | Wall time per prefill stage, per token |
 | `FQ_BENCH_LAYERS=N [FQ_BENCH_ONLY=hc\|dn\|moe\|...]` | At exit, GPU time of N decode layers (or of one stage only) |
@@ -450,4 +490,9 @@ DeltaNet layers have a fixed-size state, and the 10 full-attention layers attend
 | `FQ_LOGIT_MB=N` | Cap of the all-logits buffer used by `--dump` (default 64) |
 | `FQ_PLE_IO=N`, `FQ_NO_PREFETCH=1`, `FQ_PLE_STAT=1` | n-gram table: I/O threads (0 = sequential), no prefetch, read statistics |
 | `FQ_MTP_EVAL=1` | Teacher-forced MTP draft accuracy |
+| `FQ_EXPERT_LOG=FILE` | Append every CPU-routed MoE call's picks (layer, T, ids, weights); with `FQ_MOE_DEC_T=0` all calls |
+| `FQ_XC_PRELOAD=1` | `--expert-cache`: fill the pool at load (layer by layer, as far as it holds) |
+| `FQ_XC_PIN=N` | `--expert-cache`: number of pinned (sync-free) layers instead of the automatic choice; 0 = none |
+| `FQ_XC_NO_PREDICT=1` | `--expert-cache`: no next-layer prediction prefetch in decode |
+| `FQ_NO_COMPACT=1` | Keep the whole shards as GPU views (no `compactWeights`), for comparing memory |
 | `FQ_FAIL_GPU=N[,M...]` | Fail the N-th (M-th, ...) GPU command buffer waited for, to exercise the GPU-error recovery |

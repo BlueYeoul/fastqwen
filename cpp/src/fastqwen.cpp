@@ -49,6 +49,10 @@ static void usage(FILE* f) {
           "      --no-warmup          skip the warm-up pass at startup\n"
           "      --image-max-tokens N max tokens per image, 64..16384 (default 1024; larger images are downscaled)\n"
           "      --no-vision          do not load the vision tower (text only)\n"
+          "      --expert-cache GB    keep only GB of routed experts in memory (LRU pool), read the others from the\n"
+          "                           SSD when the router picks them (lossless; less memory, slower)\n"
+          "      --expert-cache-dir D where to keep a copy of the expert weights for fast reads (default\n"
+          "                           ~/Library/Caches/fastqwen, ~33 GB, written once; 'none': read the model shards)\n"
           "      --vision-backend B   gpu | ane | auto (default gpu). Experimental: ane encodes images on the Neural\n"
           "                           Engine (Core ML) before the request takes the engine, so decoding goes on\n"
           "                           meanwhile; auto does so only while the engine is busy\n"
@@ -92,6 +96,8 @@ struct Settings {
   std::string vision_backend = "gpu", vision_ane;
   std::vector<std::string> images;
   DenseFP8 dense = DenseFP8::Main;
+  double expert_cache = 0;  // GB, 0 = all experts mapped
+  std::string expert_cache_dir;
 };
 
 static uint64_t make_seed(long long s) {
@@ -126,6 +132,13 @@ struct Runtime {
       s += " + " + fmt_bytes(m.weights_cpu_resident) + "/" + fmt_bytes(m.weights_cpu) + " CPU-mapped";
     s += " resident";
     if (m.weights_requant) s += ", " + fmt_bytes(m.weights_requant) + " FP8 re-quantized";
+    if (m.expert_cache_cap) {
+      long n = m.expert_hits + m.expert_loads;
+      char b[96];
+      snprintf(b, sizeof b, " (hit %.1f%%, %ld loads, %.1fs)", n ? 100.0 * m.expert_hits / n : 0.0, m.expert_loads,
+               m.expert_load_s);
+      s += " | experts " + fmt_bytes(m.expert_cache) + "/" + fmt_bytes(m.expert_cache_cap) + " cached" + b;
+    }
     s += " | KV " + fmt_bytes(m.kv_used) + "/" + fmt_bytes(m.kv_capacity) + " (ctx " + std::to_string(m.ctx_used) +
          "/" + std::to_string(m.ctx_max) + ") | states " + fmt_bytes(m.state) + " | scratch " + fmt_bytes(m.other);
     s += " | process footprint " + fmt_bytes(p.footprint) + " (peak " + fmt_bytes(p.peak_footprint) + ")";
@@ -149,6 +162,15 @@ struct Runtime {
     w.set("gpu_mapped", Json::number((double)m.weights_gpu));
     w.set("cpu_mapped", Json::number((double)m.weights_cpu));
     w.set("fp8_requantized", Json::number((double)m.weights_requant));
+    if (m.expert_cache_cap) {
+      Json x = Json::object();
+      x.set("cached", Json::number((double)m.expert_cache));
+      x.set("capacity", Json::number((double)m.expert_cache_cap));
+      x.set("hits", Json::number((double)m.expert_hits));
+      x.set("loads", Json::number((double)m.expert_loads));
+      x.set("load_seconds", Json::number(m.expert_load_s));
+      j.set("expert_cache", x);
+    }
     w.set("gpu_mapped_resident", Json::number((double)m.weights_gpu_resident));
     w.set("cpu_mapped_resident", Json::number((double)m.weights_cpu_resident));
     j.set("weights", w);
@@ -185,6 +207,8 @@ struct Runtime {
     opt.snapshots = S.cache_slots;
     opt.lanes = S.cache_lanes;
     opt.vision = S.vision;
+    opt.expert_cache_gb = S.expert_cache;
+    opt.expert_cache_dir = S.expert_cache_dir;
     FQ_CHECK(metal_available(), "no Metal device\n");
     eng = make_metal_engine(S.dir, opt);
     tok = std::make_unique<Tokenizer>(S.dir);
@@ -1048,6 +1072,8 @@ int main(int argc, char** argv) {
     else if (a == "--image-max-tokens") S.image_max_tokens = (int)num();
     else if (a == "--no-image-urls") S.image_urls = false;
     else if (a == "--no-vision") S.vision = false;
+    else if (a == "--expert-cache") S.expert_cache = std::stod(next());
+    else if (a == "--expert-cache-dir") S.expert_cache_dir = next();
     else if (a == "--vision-backend") S.vision_backend = next();
     else if (a == "--vision-ane") S.vision_ane = next();
     else if (a == "-h" || a == "--help") { usage(stdout); return 0; }

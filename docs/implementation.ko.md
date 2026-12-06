@@ -289,6 +289,40 @@ MoE (top-8 + shared expert, FP8 E4M3 128×128 블록 스케일), QSA 인덱서(t
   단일 디코드와 비트 단위 동일.
 - 일반 채팅 (4 프롬프트, greedy): 없음 57.9 / 깊이1 76.9 / 깊이2 78.7 / 깊이3 77.4 / 깊이4 73.4 tok/s — 출력 전부 동일.
 
+## 전문가 캐시 (`--expert-cache GB`)
+
+라우팅 전문가는 GPU에 매핑하지 않는다. 가중치(gate, up, down: 전문가당 FP8 1 MB × 3)는 고정 크기 슬롯 풀(약 1 GB짜리
+no-copy 버퍼의 익명 메모리, 슬롯이 채워질 때 커밋)에 두고, 블록 스케일(전문가당 768 B, 전체 8 MB)은 메모리에 상주시킨다.
+층별 전문가 포인터 테이블과 전문가 `Lin`이 풀을 가리킨다.
+
+- **디코드 / 작은 청크** (GPU 라우팅, `moeDecode`): `router_topk` 뒤에 커맨드 버퍼가 `MTLSharedEvent`를 signal하고
+  기다린다. CPU(`wait()` → `xcServe`)가 고른 id를 읽고, 없는 전문가를 올리고, 테이블을 고친 뒤 signal을 돌려준다.
+  MoE 층마다 왕복 한 번으로, 이 모드의 주 비용이다: 마이크로벤치마크에서 ~130 us, 디코드 스텝 안에서는 ~300 us
+  (전문가가 전부 메모리에 있을 때 스텝당 동기화 40번은 31.7 ms, 2번은 17.9 ms). CPU가 쓴 플래그를 GPU 커널이 spin하며
+  기다리는 방식은 동작하지 않고(커맨드 버퍼 안에서는 양쪽 모두 상대의 쓰기를 못 봄), GPU가 메모리에 쓴 플래그도
+  이벤트보다 빠르지 않았으며, 인코더마다 `useResources` 대신 `MTLResidencySet`(큐 또는 커맨드 버퍼마다)을 쓰면 훨씬
+  느렸다.
+- **다음 층 예측**: 동기화 때 GPU는 다음 층의 라우터를 이 층의 MoE 입력에도 적용해 두고(`xcPredictEnc`, `bIdsP`),
+  CPU는 signal을 돌려준 뒤 그 전문가들을 백그라운드에서 읽기 시작한다(`xcPrefetchIds`). 디코드의 대기 로드가 절반으로
+  준다(`FQ_XC_NO_PREDICT=1`로 끔).
+- **고정(pinned) 층**: 디코드 MoE 호출 4096번의 워밍업 뒤 미스가 가장 많았던 층들을 고정한다. 그 층의 전문가 256개를
+  전부 두고(백그라운드에서 동기화마다 12개씩 채움) 내보내지 않으며, 다 차면 그 층의 MoE는 왕복 없이 돈다. 층 수는
+  나머지 층마다 전문가 절반씩을 LRU 몫으로 남기는 만큼(24 GB에서 41층 중 18–19층, `FQ_XC_PIN=N`으로 지정).
+  라우팅 기록 시뮬레이션에서 미스 순 선택이 앞쪽·등간격·무작위 층보다 나았다. 디코드에서 층별로 쓰이는 전문가가
+  256개 중 219–253개라, 다른 층의 미스가 조금 늘어나는 대신 동기화가 ~45% 준다.
+- **prefill** (CPU 라우팅, `moePrefill`): 층의 커널을 인코딩하기 전에 청크에 필요한 전문가를 올리고, GPU가 이 층을
+  계산하는 동안 다음 층 전문가 전부를 백그라운드에서 읽는다(`xcPrefetch`, 별도 스레드 풀). 내장 SSD에서는 읽기가
+  계산 뒤로 숨는다.
+- **교체 정책**: 디코드 크기 호출은 LRU, prefill 호출은 가장 최근에 쓴 것부터 내보낸다(풀보다 큰 전체 전문가를 층마다
+  훑으면 LRU는 매번 미스). 라우팅 기록으로 시뮬레이션한 결과 디코드에서는 LRU가 LFU·감쇠 빈도 방식보다 나았다.
+- **전문가 파일**: 처음 쓸 때 전문가 가중치를 `--expert-cache-dir`(기본 `~/Library/Caches/fastqwen`)의
+  `experts-<hash>.bin`(슬롯 크기 레코드, 본 층 + MTP 층, 33 GB)에 복사한다. 미스는 `F_NOCACHE`로 1 MB 세 번을 병렬로
+  읽는다. 측정: 내장 SSD 단일 스레드 5 GB/s, 동시 3개 이상 13.5 GB/s, 외장 USB SSD 0.9 GB/s(디코드 미스와 prefill
+  재로드 모두 읽기에 묶였던 원인).
+- 설계 근거가 된 라우팅 통계(`FQ_EXPERT_LOG`, 37k 프롬프트 + 생성 1.7k 토큰): 37k 프롬프트는 전문가의 99.3%를 쓰고,
+  답변 하나는 53–73%. 가장 적게 쓰인 10%를 지우면 (토큰, 층) 라우팅의 13–49%가 바뀌므로 전문가 삭제는 불가. 24 GB
+  LRU 풀은 디코드 조회의 98–99%를 맞춘다.
+
 ## 검증
 - `ref/qwen4_ref.py`: NumPy 전체 시퀀스 레퍼런스 (`FP8_DENSE=main|all` 로 FP8 재양자화 에뮬레이션).
 - `ref/make_tiny.py`: 같은 레이아웃의 작은 랜덤 체크포인트 (`ref/tiny`; `ref/tiny2` = head dim 128·shared=routed inter 로 융합 경로 검증; 실제 차원 4층 `ref/bench4`).
@@ -352,7 +386,7 @@ MoE (top-8 + shared expert, FP8 E4M3 128×128 블록 스케일), QSA 인덱서(t
 - **Flash-decoding split**: 디코드 시 선택된 ~2k 키를 최대 32개 스레드그룹으로 분할 후 `attn_combine` 으로 병합.
 - RoPE는 `precise::sin/cos` (64k+ 위치에서 fast-math 범위 축소 오차 방지).
 - 프리필 청크 기본 4096 (MoE 전문가 가중치 재사용 ↑).
-- 실제 체크포인트 텐서는 8바이트 정렬뿐 → 가중치 벡터를 8바이트 2회 로드 (속도 차이 없음). n-gram 테이블(20 GB, CPU 전용) 샤드는 GPU에 매핑하지 않음 (GPU 매핑 41 GB).
+- 실제 체크포인트 텐서는 8바이트 정렬뿐 → 가중치 벡터를 8바이트 2회 로드 (속도 차이 없음). 로드 중에는 샤드를 통째로 감싸고, FP8 재양자화 뒤 `compactWeights`가 GPU가 계속 읽는 텐서만 같은 매핑의 페이지 정렬 뷰로 다시 감싼다(뷰 156개, 41 GB → 34.7 GB). 가중치와 전문가 포인터 테이블을 새 뷰로 옮기고, 더 이상 쓰지 않는 BF16 원본은 `madvise`로 내보낸다. n-gram 테이블(20 GB)과 토큰 임베딩(BF16 1 GB, 패스마다 필요한 행만 CPU에서 작은 스테이징 버퍼로 복사)은 GPU에 매핑하지 않음.
 
 ### 디코드 최적화 (Metal)
 - **Hyper-connection 융합**: RMSNorm을 선형성으로 GEMV에 접어 넣음 (`hc_down`: norm+down+inject+SiLU, `hc_up_mix`: up+sigmoid+mix) — 6 dispatch → 2.
@@ -366,7 +400,7 @@ MoE (top-8 + shared expert, FP8 E4M3 128×128 블록 스케일), QSA 인덱서(t
 
 | 변수 | 효과 |
 |---|---|
-| `FQ_TIMING=1` | 디코드 wall / 인코딩 / GPU 시간 |
+| `FQ_TIMING=1` | 디코드 wall / 인코딩 / GPU 시간 (`--expert-cache`면 전문가 로드와 동기화도) |
 | `FQ_PROF=1` | 단계별 GPU 시간 |
 | `FQ_PROF=prefill` | 프리필 단계별 경과 시간 (토큰당) |
 | `FQ_BENCH_LAYERS=N [FQ_BENCH_ONLY=hc\|dn\|moe\|...]` | 종료 시 디코드 N층(또는 한 단계만)의 GPU 시간 측정 |
@@ -377,4 +411,9 @@ MoE (top-8 + shared expert, FP8 E4M3 128×128 블록 스케일), QSA 인덱서(t
 | `FQ_LOGIT_MB=N` | `--dump`에서 쓰는 all-logits 버퍼 상한 (기본 64) |
 | `FQ_PLE_IO=N`, `FQ_NO_PREFETCH=1`, `FQ_PLE_STAT=1` | n-gram 테이블: I/O 스레드 수 (0 = 순차), 미리 읽기 끔, 읽기 통계 |
 | `FQ_MTP_EVAL=1` | teacher-forced MTP 초안 정확도 |
+| `FQ_EXPERT_LOG=FILE` | CPU 라우팅 MoE 호출마다 선택(층, T, id, 가중치)을 추가 기록. `FQ_MOE_DEC_T=0`이면 모든 호출 |
+| `FQ_XC_PRELOAD=1` | `--expert-cache`: 로드 때 풀을 층 단위로 들어가는 만큼 채움 |
+| `FQ_XC_PIN=N` | `--expert-cache`: 자동 선택 대신 고정(동기화 없는) 층 수. 0 = 없음 |
+| `FQ_XC_NO_PREDICT=1` | `--expert-cache`: 디코드의 다음 층 예측 프리페치 끔 |
+| `FQ_NO_COMPACT=1` | 샤드 전체를 GPU 뷰로 유지(`compactWeights` 생략), 메모리 비교용 |
 | `FQ_FAIL_GPU=N[,M...]` | 기다린 GPU 커맨드 버퍼 중 N번째(M번째, ...)를 실패시켜 GPU 오류 복구 경로를 시험 |

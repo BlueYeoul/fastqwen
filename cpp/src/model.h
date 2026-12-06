@@ -85,6 +85,8 @@ struct Options {
   int snapshots = 6;        // Metal: prefix-cache snapshot slots
   int lanes = 2;            // Metal: attention-cache lanes (memory is committed only where written)
   bool vision = true;       // Metal: load the vision tower (if the checkpoint has one)
+  double expert_cache_gb = 0;  // Metal: > 0 keeps the routed experts in a pool of this size, loaded on demand
+  std::string expert_cache_dir;  // Metal: where the expert file goes (empty: ~/Library/Caches/fastqwen; "none": shards)
 };
 
 // Memory owned / mapped by an engine (bytes)
@@ -97,10 +99,13 @@ struct MemInfo {
   size_t kv_used = 0;          // the part holding the current tokens
   size_t state = 0;            // recurrent states, speculative checkpoints, prefix snapshot
   size_t other = 0;            // scratch activations, small weight vectors, tables
+  size_t expert_cache = 0, expert_cache_cap = 0;  // expert pool: filled / capacity (0 = all experts mapped)
+  long expert_hits = 0, expert_loads = 0;          // per (MoE call, expert): found in the pool / read from SSD
+  double expert_load_s = 0;                        // time spent reading experts
   size_t gpu_allocated = 0;    // MTLDevice.currentAllocatedSize
   size_t gpu_budget = 0;       // MTLDevice.recommendedMaxWorkingSetSize
   int ctx_used = 0, ctx_max = 0;
-  size_t owned() const { return weights_requant + kv_capacity + state + other; }
+  size_t owned() const { return weights_requant + kv_capacity + state + other + expert_cache; }
 };
 
 // Common interface of the CPU (NEON/Accelerate) and GPU (Metal) engines.

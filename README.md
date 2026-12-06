@@ -16,11 +16,11 @@ llama-server-style HTTP server or an interactive terminal chat.
 | Tool-calling agent loop | 30 chained calls, 30/30 correct, ~19–21 s (97% prefix-cache hits) |
 | Prompt cache | Reuses the conversation after editing the last message, regenerating, switching branches, or an unrelated request in between |
 | Images | Vision tower on the GPU: a 400-token image encodes in ~0.3 s, a 1024-token one (default cap) in ~1.2 s; re-sent images hit the prompt cache |
-| Memory | 4.4 GB process footprint + memory-mapped weights (38 GB GPU-mapped; the 17.9 GB n-gram table is read from SSD on demand) |
+| Memory | 4.4 GB process footprint + memory-mapped weights (32 GB GPU-mapped; the 17.9 GB n-gram table is read from SSD on demand) |
 
 ## Requirements
 
-- Apple Silicon Mac, 64 GB of unified memory recommended (38 GB of weights are GPU-mapped)
+- Apple Silicon Mac, 64 GB of unified memory recommended (32 GB of weights are GPU-mapped)
 - macOS with Metal 4 (26 or later) for the fastest prompt processing (tensor-op GEMM). Older versions fall back to a Metal 3.1 path automatically.
 - Xcode Command Line Tools, CMake ≥ 3.20
 - 56 GB of disk for the model
@@ -175,23 +175,49 @@ lanes, and a request that shares no prefix with the cached conversation goes to 
 Logged at startup and with every request; also available from `GET /memory` and `/mem` in `run` mode.
 
 ```
-[fq] memory: weights 38.2 GB/38.2 GB GPU-mapped + 4.1 GB/17.9 GB CPU-mapped resident, 1.8 GB FP8 re-quantized | KV 0 KB/3.6 GB (ctx 0/65536) | states 252 MB | scratch 2.0 GB | process footprint 4.4 GB (peak 4.4 GB) | system: used 56.3 GB, file cache 6.7 GB, available 7.7 GB of 64.0 GB, pressure normal
+[fq] memory: weights 32.3 GB/32.3 GB GPU-mapped + 5.8 GB/23.7 GB CPU-mapped resident, 1.8 GB FP8 re-quantized | KV 0 KB/3.6 GB (ctx 0/65536) | states 252 MB | scratch 2.0 GB | process footprint 4.4 GB (peak 4.4 GB) | system: used 50.1 GB, file cache 12.6 GB, available 13.9 GB of 64.0 GB, pressure normal
 [fq] chat: prompt 5496 (cached 5475) 127.6 tok/s | gen 40 78.7 tok/s | draft accept 84.6%, 2.35 tok/step | length | mem: footprint 4.6 GB, KV 156 MB/3.6 GB, sys used 56.2 GB/64.0 GB
 ```
 
-- **weights**: the memory-mapped checkpoint shards. The GPU-mapped part (38 GB) is made resident by Metal and counts
-  toward system "used". The PLE n-gram table read by the CPU (17.9 GB) only occupies the file cache for the pages
-  actually read, and the OS reclaims them under memory pressure.
+- **weights**: the memory-mapped checkpoint shards. The GPU-mapped part (32 GB: experts, FP8 projections, vision
+  tower) is made resident by Metal and counts toward system "used". Only the tensors the GPU reads are mapped for
+  it; the CPU-mapped rest (n-gram table, token embeddings, the BF16 sources of the re-quantized projections) only
+  occupies the file cache for the pages actually read, and the OS reclaims them under memory pressure.
 - **KV**: lanes × full context are reserved, but only the positions written take real memory (~1.8 GB per lane for a full 64k context).
 - **footprint**: memory owned by the process = FP8 re-quantized copies + written KV + states (recurrent states, speculative-decoding checkpoints, cache snapshots) + scratch.
 - **system**: used / file cache / available as in Activity Monitor, and the memory pressure level.
 
-**Running short of memory.** The 38 GB of GPU-mapped weights are file pages, not wired memory: when other apps take
+**Running short of memory.** The 32 GB of GPU-mapped weights are file pages, not wired memory: when other apps take
 the rest of the RAM, macOS evicts some of them, and a GPU pass that cannot bring them back fails
 (`kIOGPUCommandBufferCallbackErrorOutOfMemory`). The server then resets the engine and its prompt cache (logged as
 `[fq] GPU error: ...` with the memory line, counted in `/metrics` as `gpu_errors_total`), retries the request once
 after 2 s if nothing was sent yet, and otherwise fails that request with 503 (an `error` event when streaming); it
 keeps serving. Keep ~8 GB available beyond the model on a 64 GB Mac (Activity Monitor's memory pressure green).
+
+**Less memory: `--expert-cache GB`.** The routed experts (32 GB of FP8 weights) are most of the model, but a token uses
+8 of 256 per layer. With `--expert-cache 24` only 24 GB of them stay in memory (LRU), and the others are read from disk
+when the router picks them. The output is unchanged (same kernels and weights; logits bit-identical). The first run
+copies the expert weights to `~/Library/Caches/fastqwen` (33 GB, ~30 s; `--expert-cache-dir` to change, `none` to read
+the model shards instead), so misses read one 3 MB record from the internal SSD even when the model is on an external
+disk. Measured back to back on an M5 Pro (model on an external USB SSD, `--draft mtp`, greedy; the same 8 requests:
+3 short chats, a 37k-token document question, 4 short chats again):
+
+| | all experts in memory | `--expert-cache 24` |
+|---|---|---|
+| memory with the 37k-token prompt (footprint + GPU-mapped) | 39.8 GB (5.1 + 34.7) | 30.9 GB (29.2 + 1.7) |
+| model load | 25 s | 0.6 s |
+| prefill, 37k tokens | 36–39 s (970–1,040 tok/s) | 37 s (1,000–1,020 tok/s) |
+| prefill, short prompts (40–48 tokens) | ~200 tok/s | ~55 tok/s |
+| decode, short chats | 61–81 tok/s | 38–45 tok/s |
+| decode after the 37k prompt | 64–68 tok/s | 39 tok/s |
+| output | | identical (all 8 answers byte for byte) |
+
+So the cache saves about 9 GB at roughly 55–65% of the decode speed; long prefills are unchanged.
+
+Decode pays a GPU→CPU round trip at MoE layers (the CPU loads the experts the router picked, ~0.3 ms each) plus the
+misses. After a warm-up about half of the layers are pinned (all their experts kept) and skip the round trip, and the
+experts the next layer will likely pick are read ahead; during prefill the next layer's experts are read while the GPU
+runs the current one.
 
 ## Performance
 
